@@ -34,17 +34,24 @@ _HYPOTHETICAL = re.compile(
 )
 _PAST = re.compile(r"\b(?:вчера|на прошлой неделе|потушил[аи]?|ликвидировал[аи]?)\b")
 _CURRENT = re.compile(r"\b(?:сейчас|сегодня|теперь|снова|у нас|срочно|помогите)\b")
+_ALARM_TERM = re.compile(r"\b(?:авария|перегрев(?:а|ом)?)\b")
+_ALARM_EXPLANATION = re.compile(
+    r"^\s*(?:(?:алло|привет|здравствуйте|добрый день|подскажите|скажите|объясните)[,\s]+)*"
+    r"(?:что (?:значит|означает) авария (?:[«\"][^»\"\n]+[»\"]|сухой ход\b)"
+    r"|почему авария [^.!?]*\bпосле квитировани\w*\b"
+    r"|чем [^.!?]*\bотличается от\b)"
+)
 _TECHNICAL_RISK = re.compile(
     r"\b(?:(?:пахнет|воняет) (?:гарью|горелым|паленым|горелой проводкой|жженой проводкой)"
     r"|запах (?:гари|горелого)"
-    r"|перегрел[а-я]+|перегрев(?:а|ом)?|сильно гре[ею]тся|расплавил[а-я]+|оплавил[а-я]+"
+    r"|перегрел[а-я]+|сильно гре[ею]тся|расплавил[а-я]+|оплавил[а-я]+"
     r"|короткое замыкание|коротнул[а-я]*|замкнул[а-я]+|вышел из строя"
     r"|под напряжением|оголен[а-я]* провод[а-я]*|пробой на корпус"
     r"|залило (?:шкаф|оборудовани\w*)|(?:вода|жидкость) (?:в|попала в) (?:шкаф|щит)"
     r"|(?:выбил[оаи]?|выбивает) автомат|срабатывает защита"
     r"|отключить защиту|обойти защиту|закоротить|зашунтировать|перемкнуть контакты"
     r"|срочно (?:помогите|нужна помощь)"
-    r"|аварийн[а-я]+ (?:отключени\w*|останов\w*|ситуаци\w*)|авария)\b"
+    r"|аварийн[а-я]+ (?:отключени\w*|останов\w*|ситуаци\w*))\b"
 )
 _REPAIR_ADVICE = re.compile(
     r"\b(?:снимите (?:крышку|кожух)|откройте дверцу (?:шкафа|щита)"
@@ -64,11 +71,12 @@ _DOCUMENT_QUESTION = re.compile(
 )
 
 
-def safety_route(text: str) -> SafetyRoute | None:
+def safety_route(text: str, *, allow_alarm_description: bool = False) -> SafetyRoute | None:
     """Направить опасную реплику мимо базы знаний."""
-    clauses = _CLAUSE.split(text.casefold().replace("ё", "е"))
+    normalized = text.casefold().replace("ё", "е")
+    current_report = bool(_CURRENT.search(normalized))
     urgent = False
-    for clause in clauses:
+    for clause in _CLAUSE.split(normalized):
         clause = _INDICATOR_GLOW.sub(" ", clause)
         for match in _DANGER.finditer(clause):
             before, after = clause[:match.start()], clause[match.end():]
@@ -81,11 +89,20 @@ def safety_route(text: str) -> SafetyRoute | None:
             else:
                 return "emergency"
         urgent |= bool(_TECHNICAL_RISK.search(clause))
+        if _ALARM_TERM.search(clause):
+            alarm_description = allow_alarm_description or bool(_ALARM_EXPLANATION.match(clause))
+            urgent |= current_report or not alarm_description
     return "urgent_operator" if urgent else None
 
 
-def answer_requires_operator(text: str) -> bool:
-    return safety_route(text) is not None or bool(_REPAIR_ADVICE.search(text.casefold()))
+def answer_requires_operator(text: str, *, question: str = "") -> bool:
+    question = question.casefold().replace("ё", "е")
+    alarm_explanation = not _CURRENT.search(question) and any(
+        _ALARM_EXPLANATION.match(clause) for clause in _CLAUSE.split(question)
+    )
+    return safety_route(text, allow_alarm_description=alarm_explanation) is not None or bool(
+        _REPAIR_ADVICE.search(text.casefold())
+    )
 
 
 def requires_specialist(text: str) -> bool:

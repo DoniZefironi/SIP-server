@@ -17,7 +17,7 @@ from app.db.session import get_session
 from app.main import app
 from app.services.voice_answers import is_relevant_answer
 from app.services.voice_bot import embedded_reference, spoken_reference, voice_intent
-from app.services.voice_safety import requires_specialist, safety_route
+from app.services.voice_safety import answer_requires_operator, requires_specialist, safety_route
 
 _PATH = "/internal/telephony/answer-audio"
 _HEADERS = {"X-Telephony-Secret": "test-secret", "Content-Type": "audio/wav"}
@@ -86,6 +86,10 @@ def test_embedded_number_and_conversational_handoffs():
         ("Можно перемкнуть контакты, чтобы обойти защиту?", "urgent_operator"),
         ("Где взять памятку на случай пожара?", "urgent_operator"),
         ("Вчера шкаф загорелся, мы его потушили.", "urgent_operator"),
+        ("У нас сейчас авария «Сухой ход».", "urgent_operator"),
+        ("Что значит авария «Сухой ход»? Из шкафа идёт дым.", "emergency"),
+        ("Что значит авария «Сухой ход»? Пахнет гарью.", "urgent_operator"),
+        ("Чем перегрузка отличается от перегрева? Авария.", "urgent_operator"),
         ("Горит зелёный светодиод на панели.", None),
         ("Индикатор питания горит.", None),
         ("Огня нет, оборудование не дымит.", None),
@@ -94,6 +98,54 @@ def test_embedded_number_and_conversational_handoffs():
 )
 def test_voice_safety_routes_hazards_without_treating_indicators_as_fire(text, status):
     assert safety_route(text) == status
+
+
+@pytest.mark.parametrize(("question", "answer"), [
+    (
+        "Почему авария осталась активной после квитирования?",
+        "Квитирование подтверждает просмотр сообщения. Авария остаётся активной.",
+    ),
+    (
+        "Здравствуйте, что означает авария Сухой ход на насосе?",
+        "Это сообщение о срабатывании защиты от сухого хода.",
+    ),
+    (
+        "Чем перегрузка двигателя отличается от перегрева частотника?",
+        "Перегрузка относится к нагрузке двигателя. Перегрев относится к преобразователю.",
+    ),
+])
+async def test_voice_faq_can_explain_alarm_terms(monkeypatch, question, answer):
+    real_client = httpx.AsyncClient
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "helper.savt.by":
+            assert json.loads(request.content) == {"question": question}
+            return httpx.Response(200, json={"status": "answered", "answer": answer})
+        assert request.url.host == "tts.api.cloud.yandex.net"
+        return httpx.Response(200, content=_PCM)
+
+    monkeypatch.setattr(
+        "app.api.call_objects.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides, get_settings,
+        lambda: Settings(savtassist_api_secret="test-secret", speechkit_api_key="test-key"),
+    )
+    async with real_client(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        response = await api.post(
+            "/internal/telephony/voice-answer",
+            headers={"X-Telephony-Secret": "test-secret"}, json={"question": question},
+        )
+    assert response.status_code == 200
+    assert response.json()["status"] == "answered"
+    assert response.json()["exchange"]["answer"] == answer
+    assert calls == ["helper.savt.by", "tts.api.cloud.yandex.net"]
+    assert answer_requires_operator("Отключите защиту насоса.", question=question)
 
 
 def test_profile_answer_must_match_the_requested_field_and_action():

@@ -150,7 +150,7 @@ async def answer_question(
     except SavtAssistError as error:
         raise HTTPException(502, str(error)) from None
     if result.answer is not None and (
-        answer_requires_operator(result.answer)
+        answer_requires_operator(result.answer, question=request.question)
         or not is_relevant_answer(request.question, result.answer)
     ):
         return QuestionAnswer(status="needs_operator")
@@ -252,7 +252,7 @@ async def _spoken_answer(
     if answer is None:
         log.info("voice turn no_answer knowledge_ms=%d", (looked_up - started) * 1000)
         return VoiceTurn(status="no_answer"), b""
-    if answer_requires_operator(answer):
+    if answer_requires_operator(answer, question=question):
         log.info("voice turn urgent_operator reason=knowledge_answer")
         return VoiceTurn(status="urgent_operator"), b""
     if not is_relevant_answer(question, answer):
