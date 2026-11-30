@@ -36,6 +36,12 @@ REFERENCE_PROMPTS = {
     "reference_unavailable": "bot_reference_unavailable",
     "ask_question": "bot_ask_question",
 }
+SMALL_TALK_PROMPTS = {
+    "hello": "bot_hello",
+    "hearing": "bot_hearing",
+    "how_are_you": "bot_how_are_you",
+    "thanks": "bot_thanks",
+}
 
 
 class VoiceApiError(RuntimeError):
@@ -181,7 +187,10 @@ def _request_turn(
             "POST",
             endpoint,
             body=payload,
-            headers={"Content-Type": "application/json", "X-Telephony-Secret": secret},
+            headers={
+                "Content-Type": "application/json", "X-Telephony-Secret": secret,
+                "X-SAVT-Local-Prompts": "1",
+            },
         )
         if wait_file is not None and connection.sock is not None:
             readable, _, _ = select([connection.sock], [], [], THINKING_DELAY_SECONDS)
@@ -199,7 +208,7 @@ def _request_turn(
     result = json.loads(body)
     if not isinstance(result, dict) or result.get("status") not in (
         "answered", "operator", "done", "repeat", "emergency", "urgent_operator", "no_answer",
-        "confirm_reference", "question_ready", *REFERENCE_PROMPTS,
+        "confirm_reference", "question_ready", "small_talk", "ended", *REFERENCE_PROMPTS,
     ):
         raise RuntimeError("API голосового бота вернул неизвестный результат")
     return result
@@ -282,7 +291,14 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                 case "done":
                     return "answered" if history else "ended"
                 case "ended":
-                    return "ended"
+                    return "ended" if _play(phrases / "bot_goodbye", "") >= 0 else "hangup"
+                case "small_talk":
+                    prompt_name = turn.get("prompt")
+                    if not isinstance(prompt_name, str) or prompt_name not in SMALL_TALK_PROMPTS:
+                        raise RuntimeError("API голосового бота вернул неизвестную подсказку")
+                    prompt = phrases / SMALL_TALK_PROMPTS[prompt_name]
+                    retries = 0
+                    continue
                 case "repeat":
                     if retries:
                         if stage != "question":

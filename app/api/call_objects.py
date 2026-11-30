@@ -50,6 +50,7 @@ from app.services.voice_bot import (
     question_with_history,
     reference_confirmation,
     skips_reference,
+    small_talk_prompt,
     spoken_reference,
     voice_intent,
     voice_speech,
@@ -295,6 +296,8 @@ async def _process_audio(
     speech: VoiceSpeech,
     dialogue: VoiceTurnRequest | None = None,
     session: AsyncSession | None = None,
+    *,
+    local_prompts: bool = False,
 ) -> tuple[VoiceTurn, bytes]:
     async with _voice_deadline(dialogue.linkedid if dialogue else None):
         started = perf_counter()
@@ -305,6 +308,10 @@ async def _process_audio(
         if safety is not None:
             return VoiceTurn(status=safety), b""
         intent = voice_intent(question)
+        if local_prompts and intent in ("question", "repeat"):
+            prompt = small_talk_prompt(question)
+            if prompt is not None:
+                return VoiceTurn(status="small_talk", prompt=prompt), b""
         if intent != "question":
             return VoiceTurn(status=intent), b""
         if dialogue is not None and dialogue.stage != "question" and session is not None:
@@ -367,7 +374,10 @@ async def voice_turn(
         pcm = _voice_pcm(base64.b64decode(data.audio, validate=True), dialogue=True)
     except (ValidationError, binascii.Error, ValueError):
         raise HTTPException(422, "Некорректная реплика голосового бота") from None
-    turn, audio = await _process_audio(pcm, client, speech, data, session)
+    turn, audio = await _process_audio(
+        pcm, client, speech, data, session,
+        local_prompts=request.headers.get("X-SAVT-Local-Prompts") == "1",
+    )
     return _with_audio(turn, audio)
 
 

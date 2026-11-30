@@ -1,7 +1,10 @@
 import base64
 import io
 import json
+import runpy
 import wave
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs
@@ -386,10 +389,24 @@ async def test_voice_bot_prepares_only_meaningful_questions_before_looking_up_an
     monkeypatch,
 ):
     real_client = httpx.AsyncClient
-    spoken = iter((
-        "Алло", "Попа", "Привет", "Здрасте", "Алло, привет, ну так", "Оператор",
-        "Шкаф горит", "Где инструкция", "Шкаф не включается", "Меня зовут Иван",
-    ))
+    short_turns = (
+        ("Алло", {"status": "small_talk", "prompt": "hearing"}),
+        ("Привет", {"status": "small_talk", "prompt": "hello"}),
+        ("Алло, привет, ну так", {"status": "small_talk", "prompt": "hello"}),
+        ("Добрый день, как у вас дела?", {"status": "small_talk", "prompt": "how_are_you"}),
+        ("Вы меня слышите?", {"status": "small_talk", "prompt": "hearing"}),
+        ("Спасибо большое", {"status": "small_talk", "prompt": "thanks"}),
+        ("Спасибо, до свидания", {"status": "ended"}),
+        ("Привет, оператор", {"status": "operator"}),
+        ("Привет, шкаф горит", {"status": "emergency"}),
+        ("Попа", {"status": "repeat"}),
+    )
+    technical_turns = (
+        ("Где инструкция", True), ("Шкаф не включается", True), ("Меня зовут Иван", False),
+        ("Привет, как посмотреть журнал аварий?", True),
+    )
+    phrases = [text for text, _ in short_turns + technical_turns]
+    spoken = iter([*phrases, "Привет"])
     outbound = []
 
     def provider(request: httpx.Request) -> httpx.Response:
@@ -414,21 +431,22 @@ async def test_voice_bot_prepares_only_meaningful_questions_before_looking_up_an
     )
     payload = {"audio": base64.b64encode(_wav(_PCM)).decode(), "prepare_question": True}
     path = "/internal/telephony/voice-turn"
+    headers = {**_HEADERS, "X-SAVT-Local-Prompts": "1"}
     async with real_client(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as api:
-        for status in ("repeat", "repeat", "repeat", "repeat", "repeat", "operator", "emergency"):
-            turn = await api.post(path, headers=_HEADERS, json=payload)
-            assert turn.json() == {"status": status}
+        for _, expected in short_turns:
+            turn = await api.post(path, headers=headers, json=payload)
+            assert turn.json() == expected
 
-        for question, thinking in (
-            ("Где инструкция", True), ("Шкаф не включается", True), ("Меня зовут Иван", False),
-        ):
-            turn = await api.post(path, headers=_HEADERS, json=payload)
+        for question, thinking in technical_turns:
+            turn = await api.post(path, headers=headers, json=payload)
             assert turn.json() == {
                 "status": "question_ready", "question": question, "thinking": thinking,
             }
-        assert outbound == ["stt.api.cloud.yandex.net"] * 10
+        old_agi = await api.post(path, headers=_HEADERS, json=payload)
+        assert old_agi.json() == {"status": "repeat"}
+        assert outbound == ["stt.api.cloud.yandex.net"] * (len(phrases) + 1)
 
         answer = await api.post(
             "/internal/telephony/voice-answer",
@@ -439,6 +457,59 @@ async def test_voice_bot_prepares_only_meaningful_questions_before_looking_up_an
         assert answer.json()["exchange"] == {"question": "Где инструкция", "answer": _ANSWER}
         assert base64.b64decode(answer.json()["audio"]) == _wav(_PCM)
     assert outbound[-2:] == ["helper.savt.by", "tts.api.cloud.yandex.net"]
+
+
+@pytest.mark.parametrize("suffix", ["", "_afterhours"])
+def test_agi_plays_short_replies_and_keeps_the_dialogue_context(monkeypatch, tmp_path, suffix):
+    script = Path(__file__).resolve().parents[1] / "asterisk" / "savt-voice-bot.py"
+    dialogue = runpy.run_path(str(script))["dialogue"]
+    runtime = dialogue.__globals__
+    audio = base64.b64encode(_wav(_PCM)).decode()
+    reference = {"number": "25_125", "kind": "project"}
+    exchange = {"question": _QUESTION, "answer": _ANSWER}
+    turns = (
+        {
+            "status": "confirm_reference", "audio": audio, "reference": reference,
+            "question": _QUESTION,
+        },
+        {"status": "small_talk", "prompt": "hearing"},
+        {"status": "reference_found"},
+        {"status": "answered", "audio": audio, "exchange": exchange},
+        {"status": "small_talk", "prompt": "thanks"},
+        {"status": "ended"},
+    )
+    connection = MagicMock()
+    response = connection.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.side_effect = [json.dumps(turn).encode() for turn in turns]
+    played = []
+
+    def play(path, digits):
+        played.append(path.name)
+        return 0
+
+    monkeypatch.setitem(runtime, "HTTPConnection", lambda *args, **kwargs: connection)
+    monkeypatch.setitem(runtime, "_play", play)
+    monkeypatch.setitem(runtime, "listen", lambda *args: (None, b"question"))
+    monkeypatch.setitem(runtime, "agi", lambda command: 0)
+    monkeypatch.setitem(runtime, "TemporaryDirectory", lambda **kwargs: nullcontext(tmp_path))
+
+    assert dialogue("test-secret", tmp_path, suffix, "123.1") == "ended"
+    assert played == [
+        f"bot_question{suffix}", "answer", "bot_hearing", "bot_reference_found", "answer",
+        f"bot_feedback{suffix}", "bot_thanks", "bot_goodbye",
+    ]
+    requests = connection.request.call_args_list
+    assert [call.args[1] for call in requests] == ["/internal/telephony/voice-turn"] * len(turns)
+    assert all(call.kwargs["headers"]["X-SAVT-Local-Prompts"] == "1" for call in requests)
+    _, during_confirmation, after_hearing, _, before_thanks, after_thanks = (
+        json.loads(call.kwargs["body"]) for call in requests
+    )
+    for context in (during_confirmation, after_hearing):
+        assert context["stage"] == "confirm_reference"
+        assert context["reference"] == reference
+        assert context["pending_question"] == _QUESTION
+    assert before_thanks["history"] == after_thanks["history"] == [exchange]
 
 
 async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch):

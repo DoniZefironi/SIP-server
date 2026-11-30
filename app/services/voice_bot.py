@@ -39,6 +39,11 @@ _PROMPTS = {
     "bot_reference_unavailable": "Не удалось найти номер. Задайте вопрос, я попробую помочь.",
     "bot_retry": "Да, я слушаю. Чем могу помочь?",
     "bot_retry_long": "Сформулируйте вопрос короче, пожалуйста.",
+    "bot_hello": "Здравствуйте, я слушаю.",
+    "bot_hearing": "Да, слышу вас.",
+    "bot_how_are_you": "Всё хорошо, я на связи. Чем могу помочь?",
+    "bot_thanks": "Пожалуйста.",
+    "bot_goodbye": "Всего доброго!",
     "bot_wait": "Тактактак",
     "bot_no_answer": f"Точного ответа у меня нет. Можете задать другой вопрос. {_TRANSFER}",
     "bot_no_answer_afterhours": (
@@ -65,9 +70,38 @@ _DONE = {
     "вопрос решен", "спасибо вопрос решен", "ответ помог", "все ясно", "все понятно",
     "спасибо все понятно", "спасибо все ясно",
 }
-_GOODBYE = {"вопросов больше нет", "до свидания", "спасибо до свидания"}
+_GOODBYE = {
+    "вопросов больше нет", "до свидания", "спасибо до свидания",
+    "всего доброго", "до встречи", "пока",
+}
 _GREETING = {"алло", "здравствуйте", "здравствуй", "здрасте", "здрасьте", "привет"}
+_GREETING_PHRASES = {"добрый день", "добрый вечер", "доброе утро"}
+_GREETING_PREFIX = re.compile(
+    r"^(?:(?:" + "|".join(sorted(_GREETING | _GREETING_PHRASES)) + r")(?: |$))+"
+)
 _FILLER = re.compile(r"(?:та+к)+|эм+|м+|э+|ну|угу")
+
+type SmallTalkPrompt = Literal["hello", "hearing", "how_are_you", "thanks"]
+
+_SMALL_TALK: dict[str, SmallTalkPrompt] = {
+    "слышно": "hearing",
+    "меня слышно": "hearing",
+    "слышите": "hearing",
+    "меня слышите": "hearing",
+    "вы меня слышите": "hearing",
+    "слышите меня": "hearing",
+    "вы слышите меня": "hearing",
+    "ты меня слышишь": "hearing",
+    "как дела": "how_are_you",
+    "как у тебя дела": "how_are_you",
+    "как у вас дела": "how_are_you",
+    "как ваши дела": "how_are_you",
+    "как настроение": "how_are_you",
+    "спасибо": "thanks",
+    "большое спасибо": "thanks",
+    "спасибо большое": "thanks",
+    "благодарю": "thanks",
+}
 _SHORT_FOLLOWUPS = {"когда", "где", "почему", "зачем", "куда", "откуда", "сколько", "как"}
 _QUESTION_WORDS = re.compile(
     r"\b(?:где|куда|откуда|когда|почему|зачем|сколько|кто|что|чем|как\w*|можно|ли"
@@ -153,13 +187,14 @@ class VoiceTurn(BaseModel):
         "answered", "operator", "done", "ended", "repeat", "emergency", "urgent_operator",
         "no_answer",
         "confirm_reference", "reference_found", "reference_unavailable", "ask_question",
-        "question_ready",
+        "question_ready", "small_talk",
     ]
     audio: str | None = None
     exchange: VoiceExchange | None = None
     reference: VoiceReference | None = None
     question: str | None = None
     thinking: bool | None = None
+    prompt: SmallTalkPrompt | None = None
 
 
 def _normalized_words(text: str) -> str:
@@ -169,11 +204,11 @@ def _normalized_words(text: str) -> str:
 
 def voice_intent(text: str) -> Literal["question", "operator", "done", "ended", "repeat"]:
     words = _normalized_words(text)
-    if words in {"добрый день", "добрый вечер", "доброе утро"} or all(
+    if words in _GREETING_PHRASES or all(
         word in _GREETING or _FILLER.fullmatch(word) for word in words.split()
     ):
         return "repeat"
-    command = words.removeprefix("а ").removeprefix("алло ")
+    command = _GREETING_PREFIX.sub("", words.removeprefix("а ")).removeprefix("а ")
     command = command.removeprefix("да ").removeprefix("нет ")
     if _OPERATOR.fullmatch(command):
         return "operator"
@@ -182,6 +217,18 @@ def voice_intent(text: str) -> Literal["question", "operator", "done", "ended", 
     if command in _GOODBYE:
         return "ended"
     return "question"
+
+
+def small_talk_prompt(text: str) -> SmallTalkPrompt | None:
+    words = " ".join(
+        word for word in _normalized_words(text).split() if not _FILLER.fullmatch(word)
+    )
+    if not words:
+        return None
+    content = _GREETING_PREFIX.sub("", words).removeprefix("а ")
+    if content:
+        return _SMALL_TALK.get(content)
+    return "hearing" if all(word == "алло" for word in words.split()) else "hello"
 
 
 def has_spoken_question(text: str, history: list[VoiceExchange]) -> bool:
