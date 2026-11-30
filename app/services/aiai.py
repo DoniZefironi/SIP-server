@@ -1,11 +1,11 @@
 import asyncio
 import io
 import wave
-from dataclasses import dataclass
 
 import httpx
 
 from app.config import Settings
+from app.services.recording_transcript import Phrase
 
 _MAX_SPEECH_BYTES = 8_000_000
 _WAV_FORMAT = (1, 2, 8000)
@@ -32,12 +32,6 @@ def aiai_connection(settings: Settings) -> tuple[str, dict[str, str]]:
     if url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
         raise AiaiError("Для TELEPHONY_AIAI_BASE_URL нужен HTTPS-адрес без параметров и логина")
     return str(url).rstrip("/"), {"Authorization": f"Bearer {key}"}
-
-
-@dataclass(frozen=True, slots=True)
-class Phrase:
-    start_ms: int
-    text: str
 
 
 def mono_wav(pcm: bytes, rate: int = 8000) -> bytes:

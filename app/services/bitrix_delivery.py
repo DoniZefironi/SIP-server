@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, true
 
 from app.config import Settings
 from app.db.models import BitrixDelivery, Call, RecordingJob
@@ -93,6 +93,7 @@ def _message(marker: str, summary: CallSummary, caller_details: str | None = Non
 
 
 async def route_next(client: Bitrix, settings: Settings) -> bool:
+    call_id = settings.process_call_id
     async with SessionLocal.begin() as session:
         row = (
             await session.execute(
@@ -102,6 +103,7 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
                     RecordingJob.summary_status == SummaryStatus.COMPLETED,
                     RecordingJob.bitrix_routing_status == "pending",
                     RecordingJob.bitrix_route_due_at <= datetime.now(UTC),
+                    RecordingJob.call_id == call_id if call_id is not None else true(),
                 )
                 .order_by(RecordingJob.bitrix_route_due_at, RecordingJob.call_id)
                 .limit(1)
@@ -161,7 +163,7 @@ async def _reconcile(delivery: BitrixDelivery, client: Bitrix, marker: str) -> N
     delivery.last_error = None if external_id else "Не удалось подтвердить доставку в Bitrix24"
 
 
-async def deliver_next(client: Bitrix) -> bool:
+async def deliver_next(client: Bitrix, call_id: int | None = None) -> bool:
     async with SessionLocal.begin() as session:
         row = (
             await session.execute(
@@ -171,6 +173,7 @@ async def deliver_next(client: Bitrix) -> bool:
                 .where(
                     BitrixDelivery.status.in_(("pending", "sending")),
                     BitrixDelivery.next_attempt_at <= datetime.now(UTC),
+                    BitrixDelivery.call_id == call_id if call_id is not None else true(),
                 )
                 .order_by(
                     BitrixDelivery.next_attempt_at,
@@ -251,7 +254,7 @@ async def run_bitrix_delivery(settings: Settings) -> None:
             worked = False
             try:
                 routed = await route_next(client, settings)
-                delivered = await deliver_next(client)
+                delivered = await deliver_next(client, settings.process_call_id)
                 worked = routed or delivered
             except Exception as error:
                 # Не выводим текст исключения, в котором может оказаться URL вебхука.

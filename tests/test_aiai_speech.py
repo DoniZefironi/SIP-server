@@ -6,7 +6,7 @@ import pytest
 from app.config import Settings
 from app.services import voice_bot
 from app.services.aiai import AiaiError, AiaiSpeech, mono_wav
-from app.services.aiai_recordings import recognize_tracks
+from app.services.recording_transcript import recognize_tracks
 from app.services.voice_bot import voice_speech
 
 

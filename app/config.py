@@ -2,9 +2,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import PositiveInt, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
+
+type TranscriptionProvider = Literal["off", "speechkit", "aiai", "local"]
 
 
 class Settings(BaseSettings):
@@ -37,6 +39,9 @@ class Settings(BaseSettings):
     speech_provider: Literal["speechkit", "aiai"] = "speechkit"
     speechkit_enabled: bool = False
     speechkit_api_key: SecretStr = SecretStr("")
+    transcription_provider: TranscriptionProvider | None = None
+    process_call_id: PositiveInt | None = None
+    local_stt_model: str = "small"
     summary_provider: Literal["yandex", "aiai"] = "yandex"
     yandexgpt_enabled: bool = False
     yandexgpt_folder_id: str = ""
@@ -66,6 +71,19 @@ class Settings(BaseSettings):
     }
     sector_numbers: dict[int, str] = {}
     employee_names: dict[str, str] = {}
+
+    @field_validator("process_call_id", mode="before")
+    @classmethod
+    def _empty_call_id(cls, value: object) -> object:
+        return None if value == "" else value
+
+    @property
+    def recording_transcription_provider(self) -> TranscriptionProvider:
+        if self.transcription_provider is not None:
+            return self.transcription_provider
+        if self.speech_provider == "aiai":
+            return "aiai"
+        return "speechkit" if self.speechkit_enabled else "off"
 
     @property
     def database_url(self) -> URL:

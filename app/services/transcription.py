@@ -7,15 +7,15 @@ from enum import StrEnum
 from pathlib import Path
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.db.models import Call, RecordingJob
 from app.db.session import SessionLocal
 from app.services.aiai import AiaiError, AiaiSpeech
-from app.services.aiai_recordings import recognize_tracks, recording_paths
 from app.services.journal import Outcome
+from app.services.recording_transcript import RecordingError, recognize_tracks, recording_paths
 from app.services.recordings import ready_recording, stereo_wav
 from app.services.speechkit import SpeechKit, SpeechKitError
 
@@ -63,7 +63,7 @@ def _wav_content(call: Call, kind: str, root: Path) -> tuple[str, bool]:
     return b64encode(data).decode("ascii"), False
 
 
-def _fail_or_retry(job: RecordingJob, error: SpeechKitError | AiaiError) -> None:
+def _fail_or_retry(job: RecordingJob, error: SpeechKitError | AiaiError | RecordingError) -> None:
     job.last_error = str(error)
     if error.retryable and job.retry_count < _MAX_RETRIES:
         job.next_attempt_at = datetime.now(UTC) + _POLL_DELAY * (2**job.retry_count)
@@ -135,7 +135,7 @@ def _bot_before_ms(call: Call) -> int | None:
     return milliseconds if milliseconds > 0 else None
 
 
-async def _next_job(session: AsyncSession) -> RecordingJob | None:
+async def _next_job(session: AsyncSession, call_id: int | None = None) -> RecordingJob | None:
     return await session.scalar(
         select(RecordingJob)
         .where(
@@ -143,6 +143,7 @@ async def _next_job(session: AsyncSession) -> RecordingJob | None:
                 (Status.PENDING, Status.SUBMITTING, Status.PROCESSING)
             ),
             RecordingJob.next_attempt_at <= datetime.now(UTC),
+            RecordingJob.call_id == call_id if call_id is not None else true(),
         )
         .order_by(RecordingJob.next_attempt_at, RecordingJob.call_id)
         .limit(1)
@@ -152,7 +153,7 @@ async def _next_job(session: AsyncSession) -> RecordingJob | None:
 
 async def transcribe_next(settings: Settings, client: SpeechKit) -> bool:
     async with SessionLocal.begin() as session:
-        job = await _next_job(session)
+        job = await _next_job(session, settings.process_call_id)
         if job is None:
             return False
         if job.transcription_status == Status.SUBMITTING:
@@ -186,7 +187,7 @@ async def transcribe_next(settings: Settings, client: SpeechKit) -> bool:
 
 async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
     async with SessionLocal.begin() as session:
-        job = await _next_job(session)
+        job = await _next_job(session, settings.process_call_id)
         if job is None:
             return False
         if job.transcription_status == Status.SUBMITTING:
@@ -199,7 +200,7 @@ async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
             paths = await asyncio.to_thread(
                 recording_paths, call, job.audio_kind, settings.recordings_dir,
             )
-        except AiaiError as error:
+        except RecordingError as error:
             _fail_or_retry(job, error)
             return True
         call_id = job.call_id
@@ -219,7 +220,7 @@ async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
             )
     except TimeoutError:
         error = AiaiError("Результат отправки в AIAI.BY неизвестен: истекло время ожидания")
-    except AiaiError as exc:
+    except (AiaiError, RecordingError) as exc:
         error = exc
 
     async with SessionLocal.begin() as session:
@@ -236,8 +237,9 @@ async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
 
 
 async def run_transcription(settings: Settings) -> None:
+    provider = settings.recording_transcription_provider
     async with httpx.AsyncClient(timeout=30) as http:
-        if settings.speech_provider == "aiai":
+        if provider == "aiai":
             try:
                 client = AiaiSpeech(http, settings)
             except AiaiError as error:
@@ -252,7 +254,7 @@ async def run_transcription(settings: Settings) -> None:
             http.headers["Authorization"] = f"Api-Key {key}"
             client = SpeechKit(http)
             transcribe = transcribe_next
-        log.info("Провайдер распознавания записей: %s", settings.speech_provider)
+        log.info("Провайдер распознавания записей: %s", provider)
         while True:
             worked = False
             try:

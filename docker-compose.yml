@@ -35,5 +35,32 @@ services:
       db:
         condition: service_healthy
 
+  local-stt:
+    profiles: [local-stt]
+    build:
+      context: .
+      target: local-stt
+    restart: unless-stopped
+    cpus: 2
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TELEPHONY_DB_HOST: db
+      TELEPHONY_DB_PORT: "5432"
+      TELEPHONY_DB_NAME: ${TELEPHONY_DB_NAME:-telephony}
+      TELEPHONY_DB_USER: ${TELEPHONY_DB_USER:-telephony}
+      TELEPHONY_DB_PASSWORD: ${TELEPHONY_DB_PASSWORD:?задайте TELEPHONY_DB_PASSWORD в .env}
+      TELEPHONY_TRANSCRIPTION_PROVIDER: ${TELEPHONY_TRANSCRIPTION_PROVIDER:-off}
+      TELEPHONY_PROCESS_CALL_ID: ${TELEPHONY_PROCESS_CALL_ID:-}
+      TELEPHONY_LOCAL_STT_MODEL: ${TELEPHONY_LOCAL_STT_MODEL:-small}
+    group_add:
+      - "${TELEPHONY_ASTERISK_GID:-65534}"
+    volumes:
+      - "${TELEPHONY_RECORDINGS_DIR:-/srv/recordings}:/srv/recordings:ro"
+      - local-stt-models:/models
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   db-data:
+  local-stt-models:

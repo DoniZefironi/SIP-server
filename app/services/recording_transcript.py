@@ -1,14 +1,33 @@
 import asyncio
 import io
 import wave
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from app.db.models import Call
-from app.services.aiai import AiaiError, AiaiSpeech
 from app.services.recordings import ready_recording
 
 _MAX_RECORDING_BYTES = 60_000_000
 _AUDIO_CHUNK_BYTES = 8_000_000
+
+
+class RecordingError(Exception):
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+@dataclass(frozen=True, slots=True)
+class Phrase:
+    start_ms: int
+    text: str
+
+
+class RecordingRecognizer(Protocol):
+    async def transcribe_recording(
+        self, audio: bytes, *, with_phrases: bool = False,
+    ) -> tuple[str, list[Phrase]]: ...
 
 
 def recording_paths(call: Call, kind: str, root: Path) -> list[Path]:
@@ -19,7 +38,7 @@ def recording_paths(call: Call, kind: str, root: Path) -> list[Path]:
             return [caller, staff]
     path = ready_recording(call, "message" if kind == "message" else "mix", root)
     if path is None:
-        raise AiaiError("Запись недоступна", retryable=True)
+        raise RecordingError("Запись недоступна", retryable=True)
     return [path]
 
 
@@ -31,7 +50,7 @@ def _wav_chunks(path: Path, *, split_ms: int | None = None) -> list[tuple[int, b
             frame_size = wav.getnchannels() * sample_width
             rate = wav.getframerate()
             if frames * frame_size > _MAX_RECORDING_BYTES:
-                raise AiaiError("Запись превышает лимит расшифровки (60 МБ на дорожку)")
+                raise RecordingError("Запись превышает лимит расшифровки (60 МБ на дорожку)")
             frames_per_chunk = (_AUDIO_CHUNK_BYTES - 44) // frame_size
             split = (split_ms * rate + 999) // 1000 if split_ms is not None else 0
             boundaries = (0, split, frames) if 0 < split < frames else (0, frames)
@@ -41,7 +60,7 @@ def _wav_chunks(path: Path, *, split_ms: int | None = None) -> list[tuple[int, b
                     count = min(frames_per_chunk, right - start)
                     pcm = wav.readframes(count)
                     if len(pcm) != count * frame_size:
-                        raise AiaiError("Запись неполная", retryable=True)
+                        raise RecordingError("Запись неполная", retryable=True)
                     leading_frames = 0
                     if sample_width > 1:
                         # STT может проставить первой фразе 0 даже после длинной паузы.
@@ -56,11 +75,11 @@ def _wav_chunks(path: Path, *, split_ms: int | None = None) -> list[tuple[int, b
                         result.append((offset_ms, buffer.getvalue()))
             return result
     except (OSError, EOFError, wave.Error) as error:
-        raise AiaiError("Запись недоступна", retryable=True) from error
+        raise RecordingError("Запись недоступна", retryable=True) from error
 
 
 async def recognize_tracks(
-    client: AiaiSpeech, paths: list[Path], *, staff_label: str, bot_before_ms: int | None,
+    client: RecordingRecognizer, paths: list[Path], *, staff_label: str, bot_before_ms: int | None,
 ) -> str:
     dialogue = len(paths) == 2
     text_parts = []
