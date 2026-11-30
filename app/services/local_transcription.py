@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import io
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -20,21 +21,45 @@ from app.services.transcription import Status, _bot_before_ms, _fail_or_retry, _
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
+    from faster_whisper.transcribe import Segment
 
 log = logging.getLogger(__name__)
 MODEL_CACHE = Path("/models")
+_TURN_PAUSE_SECONDS = 0.7
+_DIALOGUE_VAD_PARAMETERS = {"min_silence_duration_ms": 500, "speech_pad_ms": 160}
+
+
+def _segment_phrases(segment: "Segment") -> Iterator[Phrase]:
+    if not segment.words:
+        yield Phrase(round(segment.start * 1000), segment.text.strip())
+        return
+
+    start = end = segment.words[0].start
+    words: list[str] = []
+    for word in segment.words:
+        if word.start - end >= _TURN_PAUSE_SECONDS:
+            yield Phrase(round(start * 1000), "".join(words).strip())
+            start = word.start
+            words = []
+        words.append(word.word)
+        end = word.end
+    yield Phrase(round(start * 1000), "".join(words).strip())
 
 
 class LocalWhisper:
     def __init__(self, model: "WhisperModel") -> None:
         self._model = model
 
-    def _recognize(self, audio: bytes) -> list[Phrase]:
-        segments, _ = self._model.transcribe(io.BytesIO(audio), language="ru", vad_filter=True)
+    def _recognize(self, audio: bytes, with_phrases: bool) -> list[Phrase]:
+        segments, _ = self._model.transcribe(
+            io.BytesIO(audio),
+            language="ru",
+            vad_filter=True,
+            word_timestamps=with_phrases,
+            vad_parameters=_DIALOGUE_VAD_PARAMETERS if with_phrases else None,
+        )
         return [
-            Phrase(round(segment.start * 1000), text)
-            for segment in segments
-            if (text := segment.text.strip())
+            phrase for segment in segments for phrase in _segment_phrases(segment) if phrase.text
         ]
 
     async def transcribe_recording(
@@ -44,7 +69,7 @@ class LocalWhisper:
         with_phrases: bool = False,
     ) -> tuple[str, list[Phrase]]:
         try:
-            phrases = await asyncio.to_thread(self._recognize, audio)
+            phrases = await asyncio.to_thread(self._recognize, audio, with_phrases)
         except (RuntimeError, OSError, ValueError) as error:
             raise RecordingError(
                 f"Ошибка локального распознавания ({type(error).__name__})"

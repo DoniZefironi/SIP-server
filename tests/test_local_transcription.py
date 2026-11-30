@@ -25,7 +25,10 @@ def test_local_recordings_override_cloud_bot_settings() -> None:
 
 async def test_local_worker_saves_dialogue_for_selected_call(tmp_path, monkeypatch) -> None:
     base = tmp_path / "call"
-    (tmp_path / "call-client.wav").write_bytes(mono_wav(b"\x01\x00" * 8000))
+    client_speech = b"\x01\x00" * 8000
+    (tmp_path / "call-client.wav").write_bytes(
+        mono_wav(client_speech + b"\0" * 48_000 + client_speech)
+    )
     (tmp_path / "call-staff.wav").write_bytes(mono_wav(b"\0" * 32_000 + b"\x02\x00" * 8000))
     call = Call(id=17, ended_at=datetime.now(UTC), recording=str(base), outcome=Outcome.ANSWERED)
     job = RecordingJob(
@@ -37,10 +40,22 @@ async def test_local_worker_saves_dialogue_for_selected_call(tmp_path, monkeypat
     )
 
     class Model:
-        def transcribe(self, stream, *, language, vad_filter):
+        def transcribe(self, stream, *, language, vad_filter, word_timestamps, vad_parameters):
             assert language == "ru" and vad_filter is True
-            text = "Вопрос" if stream.getvalue()[44] == 1 else "Ответ"
-            return iter([SimpleNamespace(start=0, text=text)]), None
+            assert word_timestamps is True and vad_parameters["min_silence_duration_ms"] == 500
+            if stream.getvalue()[44] == 1:
+                words = [
+                    SimpleNamespace(start=start, end=end, word=text)
+                    for start, end, text in (
+                        (0, 0.3, " Первый"),
+                        (0.5, 0.8, " вопрос."),
+                        (4, 4.4, " Уточнение."),
+                    )
+                ]
+                segment = SimpleNamespace(start=0, text="Первый вопрос. Уточнение.", words=words)
+            else:
+                segment = SimpleNamespace(start=0, text="Ответ.", words=None)
+            return iter([segment]), None
 
     class Session:
         async def get(self, model, call_id):
@@ -67,6 +82,8 @@ async def test_local_worker_saves_dialogue_for_selected_call(tmp_path, monkeypat
     )
     assert await local_transcription.transcribe_local_next(settings, LocalWhisper(Model()))
     assert job.transcription_status == Status.COMPLETED
-    assert job.transcript == "[00:00] Клиент: Вопрос\n[00:02] Сотрудник: Ответ"
+    assert job.transcript == (
+        "[00:00] Клиент: Первый вопрос.\n[00:02] Сотрудник: Ответ.\n[00:04] Клиент: Уточнение."
+    )
     assert job.dialogue_channels is True
     assert job.summary_status == "pending"
