@@ -223,15 +223,17 @@ async def _reference_turn(
 
 
 @asynccontextmanager
-async def _voice_deadline() -> AsyncIterator[None]:
+async def _voice_deadline(linkedid: str | None = None) -> AsyncIterator[None]:
     try:
         async with asyncio.timeout(15):
             yield
     except (AiaiError, VoiceError, SavtAssistError) as error:
+        log.warning("voice dependency failed linkedid=%r: %s", linkedid, error)
         raise HTTPException(502, str(error)) from None
     except ValidationError:
         raise HTTPException(502, "Некорректный результат распознавания") from None
     except TimeoutError:
+        log.warning("voice timeout linkedid=%r", linkedid)
         raise HTTPException(504, "Истекло время ожидания ответа бота") from None
 
 
@@ -294,7 +296,7 @@ async def _process_audio(
     dialogue: VoiceTurnRequest | None = None,
     session: AsyncSession | None = None,
 ) -> tuple[VoiceTurn, bytes]:
-    async with _voice_deadline():
+    async with _voice_deadline(dialogue.linkedid if dialogue else None):
         started = perf_counter()
         question = await speech.recognize(pcm)
         recognized = perf_counter()
@@ -378,7 +380,7 @@ async def voice_answer(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> VoiceTurn:
     """Получить озвученный ответ для уже распознанного вопроса."""
-    async with _voice_deadline():
+    async with _voice_deadline(data.linkedid):
         safety = safety_route(data.question)
         if safety is not None:
             return VoiceTurn(status=safety)

@@ -109,7 +109,7 @@ async def _poll(job: RecordingJob, call: Call, client: SpeechKit) -> None:
             transcript = await client.poll(
                 job.operation_id,
                 dialogue=job.dialogue_channels,
-                staff_label="Ася" if call.outcome == Outcome.BOT_ANSWERED else "Сотрудник",
+                staff_label=_staff_label(call),
                 bot_before_ms=_bot_before_ms(call),
             )
     except TimeoutError:
@@ -126,6 +126,14 @@ async def _poll(job: RecordingJob, call: Call, client: SpeechKit) -> None:
         return
     job.transcript = transcript
     job.transcription_status = Status.COMPLETED
+
+
+def _staff_label(call: Call) -> str:
+    if call.outcome == Outcome.BOT_ANSWERED:
+        return "Ася"
+    if call.bot_started_at is not None and call.answered_at is None:
+        return "Ася / АТС"
+    return "Сотрудник"
 
 
 def _bot_before_ms(call: Call) -> int | None:
@@ -204,7 +212,7 @@ async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
             _fail_or_retry(job, error)
             return True
         call_id = job.call_id
-        staff_label = "Ася" if call.outcome == Outcome.BOT_ANSWERED else "Сотрудник"
+        staff_label = _staff_label(call)
         bot_before_ms = _bot_before_ms(call)
         job.transcription_status = Status.SUBMITTING
         job.operation_id = None

@@ -22,8 +22,10 @@ class Station:
     async def list_action(self, fields):
         family = fields["Family"]
         if fields["Action"] == "DBGet":
-            assert (family, fields["Key"]) not in self.values
-            return {"Response": "Error", "Message": "Database entry not found"}, []
+            value = self.values.get((family, fields["Key"]))
+            if value is None:
+                return {"Response": "Error", "Message": "Database entry not found"}, []
+            return {"Response": "Success"}, [{"Event": "DBGetResponse", "Val": value}]
         assert fields["Action"] == "DBGetTree"
         return {"Response": "Success"}, [
             {"Event": "DBGetTreeResponse", "Key": f"/{family}/{key}", "Val": value}
@@ -81,6 +83,27 @@ async def test_settings_api_reads_existing_values_and_saves_one_update(station: 
         )
         assert station.values["savt", "department_routes"] == "keep"
         assert (await api.get(url)).json() == updated
+
+
+@pytest.mark.usefixtures("admin_session")
+async def test_voice_bot_switch_uses_the_existing_astdb_flag(station: Station) -> None:
+    url = "/api/settings/voice-bot"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as api:
+        assert (await api.get(url)).json() == {"enabled": False}
+        assert (await api.put(url, json={"enabled": "false"})).status_code == 422
+        assert not station.writes
+
+        for enabled, value in ((True, "1"), (False, "0")):
+            response = await api.put(url, json={"enabled": enabled})
+            assert response.status_code == 200
+            assert station.values["savt", "voice_bot_enabled"] == value
+            assert (await api.get(url)).json() == {"enabled": enabled}
+
+        assert station.values["savt", "department_routes"] == "keep"
+        station.connected = False
+        assert (await api.get(url)).status_code == 503
 
 
 @pytest.mark.usefixtures("admin_session")

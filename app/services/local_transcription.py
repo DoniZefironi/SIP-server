@@ -10,14 +10,19 @@ from typing import TYPE_CHECKING
 from app.config import Settings, get_settings
 from app.db.models import Call
 from app.db.session import SessionLocal, engine
-from app.services.journal import Outcome
 from app.services.recording_transcript import (
     Phrase,
     RecordingError,
     recognize_tracks,
     recording_paths,
 )
-from app.services.transcription import Status, _bot_before_ms, _fail_or_retry, _next_job
+from app.services.transcription import (
+    Status,
+    _bot_before_ms,
+    _fail_or_retry,
+    _next_job,
+    _staff_label,
+)
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
@@ -114,7 +119,7 @@ async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> boo
             transcript = await recognize_tracks(
                 client,
                 paths,
-                staff_label="Ася" if call.outcome == Outcome.BOT_ANSWERED else "Сотрудник",
+                staff_label=_staff_label(call),
                 bot_before_ms=_bot_before_ms(call),
             )
         except RecordingError as error:

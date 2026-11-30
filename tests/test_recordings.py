@@ -67,7 +67,7 @@ def test_transcription_uses_aligned_channels_and_falls_back_to_mix(tmp_path: Pat
         assert stereo.readframes(2) == b"\x01\x02\x05\x06\x03\x04\x00\x00"
 
 
-def test_bot_recording_is_queued_with_bitrix_routing_skipped(tmp_path: Path) -> None:
+def test_bot_recordings_are_queued_even_when_a_human_did_not_answer(tmp_path: Path) -> None:
     path = tmp_path / "conversation.wav"
     write_wav(path, b"\x00\x01" * 16)
     stem = str(path.with_suffix(""))
@@ -76,6 +76,15 @@ def test_bot_recording_is_queued_with_bitrix_routing_skipped(tmp_path: Path) -> 
         Call(id=1, outcome=Outcome.BOT_ANSWERED, recording=stem, ended_at=ended_at),
         Call(id=2, outcome=Outcome.ANSWERED, recording=stem, ended_at=ended_at),
         Call(id=3, outcome=Outcome.BOT_ANSWERED, recording=stem),
+        Call(
+            id=4, outcome=Outcome.ABANDONED_QUEUE, recording=stem,
+            bot_started_at=ended_at, ended_at=ended_at,
+        ),
+        Call(id=5, outcome=Outcome.ABANDONED_QUEUE, recording=stem, ended_at=ended_at),
+        Call(
+            id=6, outcome=Outcome.MESSAGE_AFTERHOURS, recording=stem, message_file=str(path),
+            bot_started_at=ended_at, ended_at=ended_at,
+        ),
     ]
 
     assert _ready_jobs(calls, tmp_path) == [
@@ -87,6 +96,16 @@ def test_bot_recording_is_queued_with_bitrix_routing_skipped(tmp_path: Path) -> 
         {
             "call_id": 2,
             "audio_kind": "mix",
+            "bitrix_routing_status": "pending",
+        },
+        {
+            "call_id": 4,
+            "audio_kind": "mix",
+            "bitrix_routing_status": "skipped",
+        },
+        {
+            "call_id": 6,
+            "audio_kind": "message",
             "bitrix_routing_status": "pending",
         },
     ]

@@ -3,7 +3,7 @@ from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from app.ami.client import AmiError
 from app.services.telephony_settings import StationSettings, TelephonySettings
@@ -13,6 +13,10 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 class Holidays(BaseModel):
     dates: list[date]
+
+
+class VoiceBotSettings(BaseModel):
+    enabled: StrictBool
 
 
 async def _station(request: Request) -> AsyncIterator[StationSettings]:
@@ -38,6 +42,19 @@ async def read_settings(station: Station) -> TelephonySettings:
 async def save_settings(settings: TelephonySettings, station: Station) -> TelephonySettings:
     """Применить общие настройки одним изменением AstDB."""
     return await station.save(settings)
+
+
+@router.get("/voice-bot")
+async def read_voice_bot(station: Station) -> VoiceBotSettings:
+    """Прочитать общий выключатель Аси."""
+    return VoiceBotSettings(enabled=await station.voice_bot_enabled())
+
+
+@router.put("/voice-bot")
+async def save_voice_bot(settings: VoiceBotSettings, station: Station) -> VoiceBotSettings:
+    """Применить общий выключатель Аси для новых звонков."""
+    await station.set_voice_bot_enabled(settings.enabled)
+    return settings
 
 
 @router.get("/holidays")

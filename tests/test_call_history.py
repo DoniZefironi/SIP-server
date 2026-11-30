@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import create_engine, select
 
 from app.config import Settings
-from app.db.models import Call
+from app.db.models import Call, CallEvent, RecordingJob
 from app.db.session import get_session
 from app.main import app
 from app.services.call_history import history_conditions
@@ -89,6 +89,49 @@ async def test_bot_call_duration_is_returned_in_list_and_detail(
         detail = await api.get("/api/calls/102")
     assert listing.status_code == detail.status_code == 200
     assert listing.json()["items"][0]["talk_seconds"] == detail.json()["talk_seconds"] == seconds
+
+
+async def test_call_card_shows_bot_stages_and_processing_errors(monkeypatch, admin_session):
+    now = datetime(2026, 11, 30, tzinfo=UTC)
+    call = Call(
+        id=111, linkedid="123.1", direction="incoming", sector_by_default=False,
+        started_at=now, ended_at=now, bot_started_at=now, outcome=Outcome.ABANDONED_QUEUE,
+    )
+    job = RecordingJob(
+        call_id=111, audio_kind="mix", transcription_status="failed",
+        last_error="Запись недоступна",
+        summary_status="pending", bitrix_routing_status="skipped",
+    )
+    events = [
+        CallEvent(id=2, received_at=now, payload={
+            "Stage": "api_error", "HTTPStatus": "502", "Endpoint": "voice-answer",
+            "Unrelated": "not exposed",
+        }),
+        CallEvent(id=1, received_at=now, payload={"Stage": "started"}),
+    ]
+
+    async def db_session():
+        yield AsyncMock(
+            get=AsyncMock(side_effect=[call, job]),
+            scalars=AsyncMock(side_effect=[Mock(all=lambda: []), Mock(all=lambda: events)]),
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        response = await api.get("/api/calls/111")
+
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["outcome"] == "abandoned_queue"
+    assert detail["bot_started_at"] is not None
+    assert detail["transcription_error"] == "Запись недоступна"
+    assert [event["stage"] for event in detail["bot_events"]] == ["started", "api_error"]
+    assert detail["bot_events"][1] == {
+        "received_at": "2026-11-30T00:00:00Z", "stage": "api_error",
+        "endpoint": "voice-answer", "http_status": 502,
+    }
 
 
 def test_number_search_matches_partial_formatted_and_original_numbers():

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.config import get_settings
-from app.db.models import BitrixDelivery, Call, RecordingJob
+from app.db.models import BitrixDelivery, Call, CallEvent, RecordingJob
 from app.db.session import get_session
 from app.services.bitrix import Bitrix, BitrixError
 from app.services.call_history import (
@@ -67,11 +67,22 @@ class DeliveryOut(BaseModel):
     last_error: str | None
 
 
+class BotEventOut(BaseModel):
+    received_at: datetime
+    stage: str
+    endpoint: str | None
+    http_status: int | None
+
+
 class CallDetail(CallOut):
     object_lookup: CallObjectLookup | None
+    bot_started_at: datetime | None
+    bot_events: list[BotEventOut]
     transcription_status: str | None
+    transcription_error: str | None
     transcript: str | None
     summary_status: str | None
+    summary_error: str | None
     summary: CallSummary | None
     bitrix_routing_status: str | None
     bitrix_deliveries: list[DeliveryOut]
@@ -213,18 +224,48 @@ async def get_call(
                 .order_by(BitrixDelivery.destination, BitrixDelivery.target_id)
             )
         ).all()
+    bot_events = await _bot_events(call, session) if call.bot_started_at is not None else []
     voicemail_left = job is not None and job.audio_kind == "message"
     details = await run_in_threadpool(_to_out, call, voicemail_left)
     return CallDetail(
         **details.model_dump(),
         object_lookup=call.object_lookup,
+        bot_started_at=call.bot_started_at,
+        bot_events=bot_events,
         transcription_status=job.transcription_status if job is not None else None,
+        transcription_error=job.last_error if job is not None else None,
         transcript=job.transcript if job is not None else None,
         summary_status=job.summary_status if job is not None else None,
+        summary_error=job.summary_error if job is not None else None,
         summary=job.summary if job is not None else None,
         bitrix_routing_status=job.bitrix_routing_status if job is not None else None,
         bitrix_deliveries=[DeliveryOut.model_validate(delivery) for delivery in deliveries],
     )
+
+
+async def _bot_events(call: Call, session: AsyncSession) -> list[BotEventOut]:
+    rows = await session.scalars(
+        select(CallEvent)
+        .where(
+            CallEvent.linkedid == call.linkedid,
+            CallEvent.event == "UserEvent",
+            CallEvent.payload["UserEvent"].as_string() == "SavtBot",
+        )
+        .order_by(CallEvent.id.desc())
+        .limit(50)
+    )
+    events = []
+    for event in reversed(rows.all()):
+        stage = event.payload.get("Stage")
+        if stage:
+            status = event.payload.get("HTTPStatus", "")
+            events.append(BotEventOut(
+                received_at=event.received_at,
+                stage=stage,
+                endpoint=event.payload.get("Endpoint"),
+                http_status=int(status) if re.fullmatch(r"[1-5][0-9]{2}", status) else None,
+            ))
+    return events
 
 
 @router.get("/calls/{call_id}/contacts")

@@ -13,6 +13,7 @@ type Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 _WEEKDAYS: tuple[Weekday, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _FAMILY = "savt"
 _SETTINGS_KEY = "telephony_settings"
+_VOICE_BOT_KEY = "voice_bot_enabled"
 _HOLIDAYS = "savt-holiday"
 
 # Позиции совпадают с третьим аргументом sub-setting в extensions.conf.
@@ -87,6 +88,12 @@ class StationSettings:
     async def save(self, settings: TelephonySettings) -> TelephonySettings:
         await self._db.put(_FAMILY, _SETTINGS_KEY, _pack_settings(settings))
         return settings
+
+    async def voice_bot_enabled(self) -> bool:
+        return await self._db.get(_FAMILY, _VOICE_BOT_KEY) == "1"
+
+    async def set_voice_bot_enabled(self, enabled: bool) -> None:
+        await self._db.put(_FAMILY, _VOICE_BOT_KEY, "1" if enabled else "0")
 
     async def holidays(self) -> list[date]:
         values = await self._db.list_family(_HOLIDAYS)

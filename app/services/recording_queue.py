@@ -18,18 +18,21 @@ log = logging.getLogger(__name__)
 _SCAN_INTERVAL = 15.0
 _BATCH_SIZE = 100
 _CONVERSATION_OUTCOMES = (Outcome.ANSWERED, Outcome.BOT_ANSWERED)
+_BOT_MISSED_OUTCOMES = (Outcome.ABANDONED_MENU, Outcome.ABANDONED_QUEUE)
 
 
 def _ready_jobs(calls: Sequence[Call], root: Path) -> list[dict[str, int | str]]:
     jobs = []
     for call in calls:
-        kind: AudioKind = "mix" if call.outcome in _CONVERSATION_OUTCOMES else "message"
+        missed_after_bot = call.bot_started_at is not None and call.outcome in _BOT_MISSED_OUTCOMES
+        conversation = call.outcome in _CONVERSATION_OUTCOMES or missed_after_bot
+        kind: AudioKind = "mix" if conversation else "message"
         if ready_recording(call, kind, root) is not None:
-            bitrix_status = "skipped" if call.outcome == Outcome.BOT_ANSWERED else "pending"
+            skip_delivery = call.outcome == Outcome.BOT_ANSWERED or missed_after_bot
             jobs.append({
                 "call_id": call.id,
                 "audio_kind": kind,
-                "bitrix_routing_status": bitrix_status,
+                "bitrix_routing_status": "skipped" if skip_delivery else "pending",
             })
     return jobs
 
@@ -46,7 +49,16 @@ async def enqueue_ready_recordings(settings: Settings) -> int:
                 Call.id > after_id,
                 Call.ended_at >= oldest,
                 or_(
-                    and_(Call.outcome.in_(_CONVERSATION_OUTCOMES), Call.recording.is_not(None)),
+                    and_(
+                        Call.recording.is_not(None),
+                        or_(
+                            Call.outcome.in_(_CONVERSATION_OUTCOMES),
+                            and_(
+                                Call.bot_started_at.is_not(None),
+                                Call.outcome.in_(_BOT_MISSED_OUTCOMES),
+                            ),
+                        ),
+                    ),
                     and_(
                         Call.outcome.in_(OUTCOME_BY_MESSAGE_REASON.values()),
                         Call.message_file.is_not(None),

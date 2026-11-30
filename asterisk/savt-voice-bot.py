@@ -38,6 +38,13 @@ REFERENCE_PROMPTS = {
 }
 
 
+class VoiceApiError(RuntimeError):
+    def __init__(self, endpoint: str, status: int) -> None:
+        super().__init__(f"API голосового бота вернул HTTP {status}")
+        self.endpoint = endpoint.rsplit("/", 1)[-1]
+        self.status = status
+
+
 def agi(command: str) -> int:
     print(command, flush=True)
     response = sys.stdin.readline()
@@ -45,6 +52,17 @@ def agi(command: str) -> int:
     if result is None:
         raise RuntimeError("Asterisk не подтвердил команду AGI")
     return int(result[1])
+
+
+def report_bot(linkedid: str | None, stage: str, error: VoiceApiError | None = None) -> None:
+    if not linkedid:
+        return
+    details = f",Endpoint: {error.endpoint},HTTPStatus: {error.status}" if error else ""
+    try:
+        agi(f'EXEC UserEvent "SavtBot,Linkedid: {linkedid},Stage: {stage}{details}"')
+    except (OSError, RuntimeError):
+        # Диагностика не меняет маршрут звонка при обрыве канала AGI.
+        pass
 
 
 def _choice(result: int, answered: bool) -> str | None:
@@ -174,7 +192,7 @@ def _request_turn(
                     return {"status": "done" if choice == "answered" else choice}
         with connection.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"API голосового бота вернул HTTP {response.status}")
+                raise VoiceApiError(endpoint, response.status)
             body = response.read(MAX_RESPONSE_BYTES + 1)
     if len(body) > MAX_RESPONSE_BYTES:
         raise RuntimeError("Ответ голосового бота слишком длинный")
@@ -237,6 +255,7 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                 )
             else:
                 turn = {"status": "repeat"}
+            report_bot(linkedid, turn["status"] if audio else "no_audio")
             if linkedid and not reported and turn["status"] in (
                 "answered", "confirm_reference", "no_answer", "urgent_operator", *REFERENCE_PROMPTS,
             ):
@@ -309,16 +328,33 @@ def run() -> None:
     else:
         return
 
-    secret = SECRET_FILE.read_text(encoding="ascii").strip()
-    if not secret:
-        return
     phrases = Path(sys.argv[1]) if len(sys.argv) >= 2 else Path("/var/lib/asterisk/phrases")
     suffix = "_afterhours" if len(sys.argv) >= 3 and sys.argv[2] == "_afterhours" else ""
     linkedid = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else None
-    os.set_blocking(AUDIO_FD, False)
-    result = dialogue(secret, phrases, suffix, linkedid)
-    if result in ("answered", "ended", "emergency"):
-        agi(f"SET VARIABLE SAVT_BOT_RESULT {result}")
+    report_bot(linkedid, "started")
+    try:
+        secret = SECRET_FILE.read_text(encoding="ascii").strip()
+        if not secret:
+            report_bot(linkedid, "missing_secret")
+            return
+        os.set_blocking(AUDIO_FD, False)
+        result = dialogue(secret, phrases, suffix, linkedid)
+        if result in ("answered", "ended", "emergency"):
+            agi(f"SET VARIABLE SAVT_BOT_RESULT {result}")
+        elif result == "operator":
+            report_bot(linkedid, "transferred")
+    except VoiceApiError as error:
+        report_bot(linkedid, "api_error", error)
+        print(f"SAVT voice bot: {error.endpoint} HTTP {error.status}", file=sys.stderr)
+    except TimeoutError:
+        report_bot(linkedid, "timeout")
+        print("SAVT voice bot: timeout", file=sys.stderr)
+    except (
+        OSError, HTTPException, ValueError, KeyError, TypeError, binascii.Error, RuntimeError
+    ) as error:
+        report_bot(linkedid, "error")
+        # Секрет, звук звонящего и ответ бота не выводим из процесса AGI.
+        print(f"SAVT voice bot: {type(error).__name__}", file=sys.stderr)
 
 
 def on_hangup(_signal, _frame) -> None:
@@ -327,10 +363,4 @@ def on_hangup(_signal, _frame) -> None:
 
 if __name__ == "__main__":
     signal.signal(signal.SIGHUP, on_hangup)
-    try:
-        run()
-    except (
-        OSError, HTTPException, ValueError, KeyError, TypeError, binascii.Error, RuntimeError
-    ) as error:
-        # Секрет, звук звонящего и ответ бота не выводим из процесса AGI.
-        print(f"SAVT voice bot: {type(error).__name__}", file=sys.stderr)
+    run()
