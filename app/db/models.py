@@ -26,6 +26,14 @@ class Base(DeclarativeBase):
     pass
 
 
+class CallOutputSettings(Base):
+    __tablename__ = "call_output_settings"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_call_output_settings_singleton"),)
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
+
+
 class AuthUser(Base):
     __tablename__ = "auth_users"
     __table_args__ = (

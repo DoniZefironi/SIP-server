@@ -4,8 +4,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, StrictBool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ami.client import AmiError
+from app.db.session import get_session
+from app.services.call_outputs import call_outputs_enabled, set_call_outputs_enabled
 from app.services.telephony_settings import StationSettings, TelephonySettings
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -16,6 +19,10 @@ class Holidays(BaseModel):
 
 
 class VoiceBotSettings(BaseModel):
+    enabled: StrictBool
+
+
+class CallOutputSettings(BaseModel):
     enabled: StrictBool
 
 
@@ -30,6 +37,7 @@ async def _station(request: Request) -> AsyncIterator[StationSettings]:
 
 
 Station = Annotated[StationSettings, Depends(_station)]
+Database = Annotated[AsyncSession, Depends(get_session)]
 
 
 @router.get("/telephony")
@@ -54,6 +62,19 @@ async def read_voice_bot(station: Station) -> VoiceBotSettings:
 async def save_voice_bot(settings: VoiceBotSettings, station: Station) -> VoiceBotSettings:
     """Применить общий выключатель Аси для новых звонков."""
     await station.set_voice_bot_enabled(settings.enabled)
+    return settings
+
+
+@router.get("/call-outputs")
+async def read_call_outputs(session: Database) -> CallOutputSettings:
+    """Прочитать общий выключатель выжимок и доставки звонков в Bitrix24."""
+    return CallOutputSettings(enabled=await call_outputs_enabled(session))
+
+
+@router.put("/call-outputs")
+async def save_call_outputs(settings: CallOutputSettings, session: Database) -> CallOutputSettings:
+    """Приостановить или возобновить выжимки и доставку звонков в Bitrix24."""
+    await set_call_outputs_enabled(session, settings.enabled)
     return settings
 
 

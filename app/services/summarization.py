@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db.models import RecordingJob
 from app.db.session import SessionLocal
 from app.services.aiai import AiaiError, aiai_connection
+from app.services.call_outputs import call_outputs_enabled
 from app.services.summary_model import ChatSummary, SummaryError
 from app.services.transcription import Status as TranscriptionStatus
 from app.services.yandexgpt import YandexGpt
@@ -42,6 +43,8 @@ def _fail_or_retry(job: RecordingJob, error: SummaryError) -> None:
 
 async def summarize_next(client: ChatSummary, call_id: int | None = None) -> bool:
     async with SessionLocal.begin() as session:
+        if not await call_outputs_enabled(session, lock=True):
+            return False
         job = await session.scalar(
             select(RecordingJob)
             .where(

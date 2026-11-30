@@ -1,7 +1,10 @@
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 
 from app.ami.astdb import AstDB
+from app.db.session import get_session
 from app.main import app
 from app.services.telephony_settings import StationSettings
 
@@ -104,6 +107,32 @@ async def test_voice_bot_switch_uses_the_existing_astdb_flag(station: Station) -
         assert station.values["savt", "department_routes"] == "keep"
         station.connected = False
         assert (await api.get(url)).status_code == 503
+
+
+@pytest.mark.usefixtures("admin_session")
+async def test_call_outputs_switch_uses_database_without_asterisk(monkeypatch) -> None:
+    database = AsyncMock()
+
+    async def session():
+        yield database
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, session)
+    monkeypatch.setattr(app.state, "station_settings", None, raising=False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as api:
+        url = "/api/settings/call-outputs"
+        database.scalar.return_value = True
+        assert (await api.get(url)).json() == {"enabled": True}
+        assert (await api.put(url, json={"enabled": "false"})).status_code == 422
+        database.execute.assert_not_awaited()
+
+        result = await api.put(url, json={"enabled": False})
+        assert result.status_code == 200
+        assert result.json() == {"enabled": False}
+        statement = database.execute.call_args.args[0]
+        assert statement.compile().params["enabled"] is False
+        database.commit.assert_awaited_once()
 
 
 @pytest.mark.usefixtures("admin_session")

@@ -11,6 +11,7 @@ from app.config import Settings
 from app.db.models import BitrixDelivery, Call, RecordingJob
 from app.db.session import SessionLocal
 from app.services.bitrix import Bitrix, BitrixError, positive_id
+from app.services.call_outputs import call_outputs_enabled
 from app.services.phones import crm_phone_variants
 from app.services.summarization import SummaryStatus
 from app.services.summary_model import CallSummary
@@ -95,6 +96,8 @@ def _message(marker: str, summary: CallSummary, caller_details: str | None = Non
 async def route_next(client: Bitrix, settings: Settings) -> bool:
     call_id = settings.process_call_id
     async with SessionLocal.begin() as session:
+        if not await call_outputs_enabled(session, lock=True):
+            return False
         row = (
             await session.execute(
                 select(RecordingJob, Call)
@@ -164,6 +167,14 @@ async def _reconcile(delivery: BitrixDelivery, client: Bitrix, marker: str) -> N
 
 
 async def deliver_next(client: Bitrix, call_id: int | None = None) -> bool:
+    # Отправка проходит между двумя транзакциями задачи. Разрешение держим отдельно.
+    async with SessionLocal.begin() as settings_session:
+        if not await call_outputs_enabled(settings_session, lock=True):
+            return False
+        return await _deliver_next(client, call_id)
+
+
+async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
     async with SessionLocal.begin() as session:
         row = (
             await session.execute(
