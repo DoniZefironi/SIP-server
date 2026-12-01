@@ -36,6 +36,7 @@ REFERENCE_PROMPTS = {
     "reference_unavailable": "bot_reference_unavailable",
     "ask_question": "bot_ask_question",
 }
+FAULT_STAGES = {"ask_fault_location": "fault_location", "ask_fault_symptom": "fault_symptom"}
 SMALL_TALK_PROMPTS = {
     "hello": "bot_hello",
     "hearing": "bot_hearing",
@@ -208,7 +209,8 @@ def _request_turn(
     result = json.loads(body)
     if not isinstance(result, dict) or result.get("status") not in (
         "answered", "operator", "done", "repeat", "emergency", "urgent_operator", "no_answer",
-        "confirm_reference", "question_ready", "small_talk", "ended", *REFERENCE_PROMPTS,
+        "confirm_reference", "question_ready", "small_talk", "ended",
+        *REFERENCE_PROMPTS, *FAULT_STAGES,
     ):
         raise RuntimeError("API голосового бота вернул неизвестный результат")
     return result
@@ -218,6 +220,7 @@ def fetch_turn(secret: str, audio: bytes, context: dict, wait_file: Path) -> dic
     deadline = monotonic() + TURN_TIMEOUT_SECONDS
     turn = _request_turn(secret, "/internal/telephony/voice-turn", {
         **context, "audio": base64.b64encode(audio).decode("ascii"), "prepare_question": True,
+        "clarify_fault": True,
     }, deadline)
     if turn["status"] != "question_ready":
         return turn
@@ -267,6 +270,7 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
             report_bot(linkedid, turn["status"] if audio else "no_audio")
             if linkedid and not reported and turn["status"] in (
                 "answered", "confirm_reference", "no_answer", "urgent_operator", *REFERENCE_PROMPTS,
+                *FAULT_STAGES,
             ):
                 agi(f'EXEC UserEvent "SavtCall,Stage: bot_answered,Linkedid: {linkedid}"')
                 reported = True
@@ -301,7 +305,7 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                     continue
                 case "repeat":
                     if retries:
-                        if stage != "question":
+                        if stage in ("reference", "confirm_reference"):
                             stage, reference, pending_question = "question", None, None
                             retries = 0
                             prompt = phrases / "bot_ask_question"
@@ -314,6 +318,13 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
             if turn["status"] in REFERENCE_PROMPTS:
                 stage, reference, pending_question = "question", None, None
                 prompt = phrases / REFERENCE_PROMPTS[turn["status"]]
+                continue
+            if turn["status"] in FAULT_STAGES:
+                pending_question = turn.get("question")
+                if not isinstance(pending_question, str) or not pending_question.strip():
+                    raise RuntimeError("API не вернул вопрос для уточнения неисправности")
+                stage, reference = FAULT_STAGES[turn["status"]], None
+                prompt = phrases / f"bot_{stage}"
                 continue
             answer = base64.b64decode(turn["audio"], validate=True)
             if len(answer) > MAX_ANSWER_BYTES or answer[:4] != b"RIFF" or answer[8:12] != b"WAVE":

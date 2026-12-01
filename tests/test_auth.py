@@ -26,6 +26,7 @@ async def test_private_routes_reject_anonymous_requests():
             "/api/calls/1/contacts",
             "/api/statistics/calls?date_from=2026-11-25T00:00Z&date_to=2026-11-26T00:00Z",
             "/api/statistics/callers?date_from=2026-11-25T00:00Z&date_to=2026-11-26T00:00Z",
+            "/api/statistics/periods", "/api/statistics/callers/contacts?phone=%2B375291234567",
             "/api/departments", "/api/departments/25", "/api/contacts", "/api/settings/telephony",
             "/api/settings/holidays", "/api/events", "/api/auth/users", "/docs", "/openapi.json",
         ):

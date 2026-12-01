@@ -1,9 +1,15 @@
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from app.db.models import BitrixContact
+from app.db.session import get_session
+from app.main import app
 from app.services.bitrix import Bitrix, BitrixError
 from app.services.bitrix_contacts import _contact_values, _station_numbers
 
@@ -52,3 +58,31 @@ def test_contact_numbers_are_normalized_for_station():
     assert _station_numbers([values["phones"], ["+375291234567", "+74951234567"]]) == {
         "375291234567", "80291234567", "74951234567",
     }
+
+
+async def test_contact_listing_filters_phone_less_rows_before_count_and_pagination(
+    monkeypatch, admin_session,
+):
+    now = datetime.now(UTC)
+    contact = BitrixContact(id=7, name="Анна", phones=["+375291234567"], skip_bot=False)
+
+    @asynccontextmanager
+    async def begin():
+        yield
+
+    db = SimpleNamespace(
+        begin=begin, scalar=AsyncMock(side_effect=[1, now]),
+        scalars=AsyncMock(return_value=[contact]),
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        response = await api.get("/api/contacts", params={"q": "Анна", "limit": 1})
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert [item["id"] for item in response.json()["items"]] == [7]
+    for query in (db.scalar.await_args_list[0].args[0], db.scalars.await_args.args[0]):
+        sql = str(query.compile(compile_kwargs={"literal_binds": True}))
+        assert "cardinality(bitrix_contacts.phones) > 0" in sql

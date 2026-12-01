@@ -511,6 +511,79 @@ async def test_voice_bot_prepares_only_meaningful_questions_before_looking_up_an
     assert outbound[-2:] == ["helper.savt.by", "tts.api.cloud.yandex.net"]
 
 
+async def test_fault_clarification_collects_missing_details_before_search(monkeypatch):
+    real_client = httpx.AsyncClient
+    original = "У меня ошибка"
+    location = "На панели шкафа"
+    symptom = "Е36"
+    complete = "В СКАДА ошибка Е36"
+    spoken = iter((
+        original, location, symptom, complete, "На панели шкафа ошибка",
+        "Где посмотреть журнал ошибок?", "Ошибка Е36", "Не знаю", "Шкаф дымится",
+    ))
+    searches = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "stt.api.cloud.yandex.net":
+            return httpx.Response(200, json={"result": next(spoken)})
+        if request.url.host == "helper.savt.by":
+            searches.append(json.loads(request.content)["question"])
+            return httpx.Response(200, json={"status": "answered", "answer": _ANSWER})
+        assert request.url.host == "tts.api.cloud.yandex.net"
+        return httpx.Response(200, content=_PCM)
+
+    monkeypatch.setattr(
+        "app.api.call_objects.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_settings,
+        lambda: Settings(savtassist_api_secret="test-secret", speechkit_api_key="test-key"),
+    )
+    payload = {
+        "audio": base64.b64encode(_wav(_PCM)).decode(),
+        "prepare_question": True, "clarify_fault": True,
+    }
+    async with real_client(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        async def turn(**context):
+            result = await api.post(
+                "/internal/telephony/voice-turn", headers=_HEADERS, json={**payload, **context},
+            )
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        where = await turn(stage="reference")
+        assert where == {"status": "ask_fault_location", "question": original}
+        what = await turn(stage="fault_location", pending_question=where["question"])
+        assert what["status"] == "ask_fault_symptom"
+        assert original in what["question"] and location in what["question"]
+        ready = await turn(stage="fault_symptom", pending_question=what["question"])
+        assert ready["status"] == "question_ready"
+        assert "Е36" in ready["question"]
+        assert not searches
+        answer = await api.post(
+            "/internal/telephony/voice-answer", headers={"X-Telephony-Secret": "test-secret"},
+            json={"question": ready["question"]},
+        )
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["status"] == "answered"
+        assert searches == [ready["question"]]
+        assert all(part in searches[0] for part in (original, location, symptom))
+
+        assert (await turn())["status"] == "question_ready"
+        assert (await turn())["status"] == "ask_fault_symptom"
+        assert (await turn())["status"] == "question_ready"
+        with_code = await turn()
+        assert with_code["status"] == "ask_fault_location"
+        assert (await turn(stage="fault_location", pending_question=with_code["question"])) == {
+            "status": "question_ready", "question": "Ошибка Е36", "thinking": False,
+        }
+        assert await turn(stage="fault_symptom", pending_question=what["question"]) == {
+            "status": "emergency",
+        }
+
+
 @pytest.mark.parametrize("suffix", ["", "_afterhours"])
 def test_agi_plays_short_replies_and_keeps_the_dialogue_context(monkeypatch, tmp_path, suffix):
     script = Path(__file__).resolve().parents[1] / "asterisk" / "savt-voice-bot.py"
@@ -526,6 +599,8 @@ def test_agi_plays_short_replies_and_keeps_the_dialogue_context(monkeypatch, tmp
         },
         {"status": "small_talk", "prompt": "hearing"},
         {"status": "reference_found"},
+        {"status": "ask_fault_location", "question": "Возникла ошибка"},
+        {"status": "ask_fault_symptom", "question": "Возникла ошибка на панели"},
         {"status": "answered", "audio": audio, "exchange": exchange},
         {"status": "small_talk", "prompt": "thanks"},
         {"status": "ended"},
@@ -548,19 +623,25 @@ def test_agi_plays_short_replies_and_keeps_the_dialogue_context(monkeypatch, tmp
 
     assert dialogue("test-secret", tmp_path, suffix, "123.1") == "ended"
     assert played == [
-        f"bot_question{suffix}", "answer", "bot_hearing", "bot_reference_found", "answer",
+        f"bot_question{suffix}", "answer", "bot_hearing", "bot_reference_found",
+        "bot_fault_location", "bot_fault_symptom", "answer",
         f"bot_feedback{suffix}", "bot_thanks", "bot_goodbye",
     ]
     requests = connection.request.call_args_list
     assert [call.args[1] for call in requests] == ["/internal/telephony/voice-turn"] * len(turns)
     assert all(call.kwargs["headers"]["X-SAVT-Local-Prompts"] == "1" for call in requests)
-    _, during_confirmation, after_hearing, _, before_thanks, after_thanks = (
+    _, during_confirmation, after_hearing, _, where, what, before_thanks, after_thanks = (
         json.loads(call.kwargs["body"]) for call in requests
     )
     for context in (during_confirmation, after_hearing):
         assert context["stage"] == "confirm_reference"
         assert context["reference"] == reference
         assert context["pending_question"] == _QUESTION
+    assert where["stage"] == "fault_location" and where["pending_question"] == "Возникла ошибка"
+    assert what["stage"] == "fault_symptom" and what["pending_question"] == (
+        "Возникла ошибка на панели"
+    )
+    assert where["clarify_fault"] and what["clarify_fault"]
     assert before_thanks["history"] == after_thanks["history"] == [exchange]
 
 

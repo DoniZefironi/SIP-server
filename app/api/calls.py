@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.config import get_settings
-from app.db.models import BitrixDelivery, Call, CallEvent, RecordingJob
+from app.db.models import BitrixContact, BitrixDelivery, Call, CallEvent, RecordingJob
 from app.db.session import get_session
 from app.services.bitrix import Bitrix, BitrixError
 from app.services.call_history import (
@@ -281,16 +281,34 @@ async def get_call_contacts(
             raise HTTPException(404, "Звонок не найден")
         raw_number = normalize_phone(call.caller_raw)
         number = call.caller or raw_number
-        numbers = crm_phone_variants(number, call.caller_raw if raw_number == number else None)
-    if not numbers:
+        raw = call.caller_raw if raw_number == number else None
+    return await lookup_client_contacts(request, session, number, raw)
+
+
+async def lookup_client_contacts(
+    request: Request, session: AsyncSession, number: str | None, raw: str | None,
+) -> ClientContacts:
+    if not number:
         return ClientContacts(items=[])
 
     bitrix: Bitrix | None = getattr(request.app.state, "bitrix", None)
     if bitrix is None:
         raise HTTPException(503, "Не настроен поиск контактов Bitrix24")
+    async with session.begin():
+        cached = (await session.execute(
+            select(BitrixContact.id, BitrixContact.name)
+            .where(BitrixContact.phones.any_() == number)
+            .order_by(BitrixContact.id)
+        )).all()
+    if cached:
+        return ClientContacts(items=[
+            ClientContact(id=row.id, name=row.name, url=bitrix.card_url("contact", row.id))
+            for row in cached
+        ])
+
     try:
         async with asyncio.timeout(8):
-            ids = await bitrix.find_by_phone("contact", numbers)
+            ids = await bitrix.find_by_phone("contact", crm_phone_variants(number, raw))
             cards = await bitrix.caller_cards("contact", ids)
     except (BitrixError, TimeoutError):
         raise HTTPException(502, "Не удалось найти контакты в Bitrix24") from None

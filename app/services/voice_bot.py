@@ -37,6 +37,13 @@ _PROMPTS = {
     "bot_ask_question": "Хорошо, задайте ваш вопрос.",
     "bot_reference_found": "Спасибо, нашла номер. Задайте ваш вопрос.",
     "bot_reference_unavailable": "Не удалось найти номер. Задайте вопрос, я попробую помочь.",
+    "bot_fault_location": (
+        "Где именно возникла ошибка? В СКАДА, на панели шкафа или на самом оборудовании?"
+    ),
+    "bot_fault_symptom": (
+        "Что именно происходит? Назовите текст или код ошибки, если он есть, "
+        "или опишите, что вы видите."
+    ),
     "bot_retry": "Да, я слушаю. Чем могу помочь?",
     "bot_retry_long": "Сформулируйте вопрос короче, пожалуйста.",
     "bot_hello": "Здравствуйте, я слушаю.",
@@ -118,6 +125,10 @@ _NO_REFERENCE = {
     "пропустить", "нет", "неверно", "нет неверно", "не тот номер",
 }
 _CONFIRMED = {"да", "верно", "да верно", "да правильно", "правильно", "все верно", "да все верно"}
+_UNKNOWN_FAULT_DETAIL = {
+    "не знаю", "я не знаю", "не помню", "я не помню", "не могу сказать", "не вижу",
+    "нет", "не знаю где", "не знаю где именно", "не знаю что именно",
+}
 _REFERENCE_PREFIX = re.compile(
     r"^(?:у меня )?(?:номер\s+)?(шкаф[а]?|объект[а]?|проект[а]?)\b[\s:№,]*"
 )
@@ -162,18 +173,24 @@ class VoiceTurnRequest(BaseModel):
 
     audio: str = Field(max_length=((MAX_VOICE_WAV_BYTES + 2) // 3) * 4)
     history: list[VoiceExchange] = Field(default_factory=list, max_length=2)
-    stage: Literal["reference", "confirm_reference", "question"] = "question"
+    stage: Literal[
+        "reference", "confirm_reference", "question", "fault_location", "fault_symptom",
+    ] = "question"
     reference: VoiceReference | None = None
     pending_question: str | None = Field(default=None, min_length=1, max_length=2000)
     linkedid: str | None = Field(default=None, min_length=1, max_length=64)
     prepare_question: bool = False
+    clarify_fault: bool = False
 
     @model_validator(mode="after")
-    def require_reference_for_confirmation(self) -> "VoiceTurnRequest":
+    def validate_dialogue_context(self) -> "VoiceTurnRequest":
         if (self.stage == "confirm_reference") != (self.reference is not None):
             raise ValueError("Номер требуется при подтверждении")
-        if self.pending_question is not None and self.stage != "confirm_reference":
-            raise ValueError("Ожидающий вопрос допустим при подтверждении номера")
+        if self.stage in ("fault_location", "fault_symptom"):
+            if not (self.clarify_fault and self.prepare_question and self.pending_question):
+                raise ValueError("Для уточнения нужен исходный вопрос")
+        elif self.pending_question is not None and self.stage != "confirm_reference":
+            raise ValueError("Ожидающий вопрос допустим при подтверждении номера или уточнении")
         return self
 
 
@@ -187,7 +204,7 @@ class VoiceTurn(BaseModel):
         "answered", "operator", "done", "ended", "repeat", "emergency", "urgent_operator",
         "no_answer",
         "confirm_reference", "reference_found", "reference_unavailable", "ask_question",
-        "question_ready", "small_talk",
+        "question_ready", "small_talk", "ask_fault_location", "ask_fault_symptom",
     ]
     audio: str | None = None
     exchange: VoiceExchange | None = None
@@ -249,6 +266,11 @@ def skips_reference(text: str) -> bool:
 
 def confirms_reference(text: str) -> bool:
     return _normalized_words(text) in _CONFIRMED
+
+
+def unknown_fault_detail(text: str) -> bool:
+    words = _normalized_words(text)
+    return words in _UNKNOWN_FAULT_DETAIL or words in _CONFIRMED
 
 
 def _number_groups(text: str) -> list[str]:

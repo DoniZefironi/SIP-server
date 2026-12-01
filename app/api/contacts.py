@@ -54,8 +54,8 @@ async def list_contacts(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ContactsPage:
-    """Справочник контактов Bitrix24 и локальные метки пропуска бота."""
-    conditions = []
+    """Контакты Bitrix24 с телефонами и локальные метки пропуска бота."""
+    conditions = [func.cardinality(BitrixContact.phones) > 0]
     if skip_bot is not None:
         conditions.append(BitrixContact.skip_bot == skip_bot)
     if term := q.strip():

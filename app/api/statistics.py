@@ -2,13 +2,13 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import AwareDatetime, BaseModel, computed_field
-from sqlalchemy import Date, cast, func, or_, select
+from sqlalchemy import Date, cast, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.api.calls import CallCounts
+from app.api.calls import CallCounts, ClientContacts, lookup_client_contacts
 from app.db.models import Call
 from app.db.session import get_session
 from app.services.call_history import (
@@ -17,6 +17,7 @@ from app.services.call_history import (
     call_count_columns,
     history_conditions,
 )
+from app.services.phones import normalize_phone
 
 router = APIRouter(prefix="/statistics", tags=["statistics"])
 _TIMEZONE = "Europe/Minsk"
@@ -56,6 +57,49 @@ class CallerStats(BaseModel):
 class CallerStatsPage(BaseModel):
     items: list[CallerStats]
     total: int
+
+
+class ReportPeriod(BaseModel):
+    id: str
+    date_from: datetime
+    date_to: datetime
+
+
+class ReportPeriods(BaseModel):
+    timezone: str
+    items: list[ReportPeriod]
+
+
+@router.get("/periods")
+async def report_periods(
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ReportPeriods:
+    """Актуальные границы периодов для истории и статистики по календарю Минска."""
+    local_now = func.timezone(_TIMEZONE, func.now())
+    week = func.date_trunc("week", local_now)
+    month = func.date_trunc("month", local_now)
+    year = func.date_trunc("year", local_now)
+    one_week = literal_column("INTERVAL '1 week'")
+    one_month = literal_column("INTERVAL '1 month'")
+    one_year = literal_column("INTERVAL '1 year'")
+    periods = {
+        "current_month": (month, month + one_month),
+        "previous_month": (month - one_month, month),
+        "current_week": (week, week + one_week),
+        "previous_week": (week - one_week, week),
+        "current_year": (year, year + one_year),
+    }
+    # Сначала календарная арифметика в Минске, затем границы timestamptz для фильтров API.
+    result = await session.execute(select(*(
+        func.timezone(_TIMEZONE, boundary).label(f"{period}_{field}")
+        for period, boundaries in periods.items()
+        for field, boundary in zip(("from", "to"), boundaries, strict=True)
+    )))
+    bounds = result.mappings().one()
+    return ReportPeriods(timezone=_TIMEZONE, items=[
+        ReportPeriod(id=period, date_from=bounds[f"{period}_from"], date_to=bounds[f"{period}_to"])
+        for period in periods
+    ])
 
 
 def _report_conditions(
@@ -120,3 +164,24 @@ async def caller_statistics(
     return CallerStatsPage(
         items=[CallerStats.model_validate(row) for row in result.mappings()], total=total or 0
     )
+
+
+@router.get("/callers/contacts")
+async def caller_contacts(
+    phone: Annotated[str, Query(min_length=1, max_length=64)],
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ClientContacts:
+    """Карточки Bitrix24 по полному номеру клиента из журнала звонков."""
+    number = normalize_phone(phone)
+    if number is None:
+        raise HTTPException(422, "Укажите полный номер клиента")
+    async with session.begin():
+        row = (await session.execute(
+            select(Call.caller_raw).where(Call.caller == number)
+            .order_by(Call.started_at.desc(), Call.id.desc()).limit(1)
+        )).one_or_none()
+    if row is None:
+        return ClientContacts(items=[])
+    raw = row.caller_raw if normalize_phone(row.caller_raw) == number else phone
+    return await lookup_client_contacts(request, session, number, raw)

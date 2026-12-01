@@ -31,9 +31,53 @@ _CHAT_CLARIFICATION = re.compile(
     r"|(?:в|о) каком чате(?: (?:речь|вы говорите))?|в какой чат(?: мне)? писать)"
 )
 _EQUIPMENT_FAULT = re.compile(
-    r"\b(?:ошибк\w*|сбой|неисправност\w*|не работает|не включается|не запускается)\b"
+    r"\b(?:ошибк\w*|сбо[йия]\w*|неполадк\w*|неисправност\w*"
+    r"|не (?:работает|включается|запускается|открывается)|нет связи|пропала связь)\b"
 )
 _PROFILE_SETTINGS = re.compile(r"\b(?:профил\w*|аватар\w*|личн\w* кабинет\w*)\b")
+_GENERAL_QUESTION = re.compile(
+    r"\b(?:что (?:это такое|такое|значит|означает)|расшифруй\w*"
+    r"|(?:где|как) (?:найти|посмотреть|открыть|прочитать)"
+    r"|(?:чем|в чем) отлича\w*)\b"
+)
+_FAULT_LOCATION = re.compile(
+    r"\b(?:scada|скад[аыуеой]?|асу\s+тп|(?:на|в) (?:экран\w*|панел\w*|интерфейс\w*"
+    r"|приложени\w*|журнал\w*|контроллер\w*|насосн\w*|линии))\b"
+    r"|\b(?:шкаф|объект|щит|насос|контроллер)\w*\s*(?:номер\s*|№\s*)?\d"
+)
+_FAULT_CODE = re.compile(
+    r"\b(?:[a-zа-я]{1,3}-?\d{1,6}|[aefаеэф]\s+\d{1,6}"
+    r"|(?:ошибк[аиу]|код(?:\s+ошибки)?)\s*[:№]?\s*\d{1,6})\b"
+)
+_FAULT_SYMPTOM = re.compile(
+    r"\b(?:нет связи|пропала связь|черн\w* экран|экран (?:погас|пустой|не горит)"
+    r"|завис\w*|вылетает|перезагружается|не отобража\w*|не реагиру\w*"
+    r"|не открывается\s+\w+|при (?:запуске|включении|открытии)\b.*\bошибк\w*"
+    r"|(?:пишет|выдает|показывает)\s*[:«\"]\s*\S)"
+)
+
+
+def _normalized(text: str) -> str:
+    return text.casefold().replace("ё", "е")
+
+
+def is_fault_report(question: str) -> bool:
+    text = _normalized(question)
+    return bool(
+        not _GENERAL_QUESTION.search(text)
+        and (
+            _EQUIPMENT_FAULT.search(text) or _FAULT_CODE.search(text) or _FAULT_SYMPTOM.search(text)
+        )
+    )
+
+
+def has_fault_location(question: str) -> bool:
+    return bool(_FAULT_LOCATION.search(_normalized(question)))
+
+
+def has_fault_symptom(question: str) -> bool:
+    text = _normalized(question)
+    return bool(_FAULT_CODE.search(text) or _FAULT_SYMPTOM.search(text))
 
 
 def phone_channel_answer(question: str) -> str | None:
@@ -48,8 +92,8 @@ def phone_channel_answer(question: str) -> str | None:
 
 def is_relevant_answer(question: str, answer: str) -> bool:
     """Отсечь отказы, непрошеный переход в чат и подмену поля настроек."""
-    ask = question.casefold().replace("ё", "е")
-    reply = answer.casefold().replace("ё", "е")
+    ask = _normalized(question)
+    reply = _normalized(answer)
     if _NO_ANSWER.search(reply) or (_CHAT.search(reply) and not _CHAT.search(ask)):
         return False
     if _EQUIPMENT_FAULT.search(ask) and not _PROFILE_SETTINGS.search(ask):

@@ -29,7 +29,13 @@ from app.services.savtassist import (
     SavtAssist,
     SavtAssistError,
 )
-from app.services.voice_answers import is_relevant_answer, phone_channel_answer
+from app.services.voice_answers import (
+    has_fault_location,
+    has_fault_symptom,
+    is_fault_report,
+    is_relevant_answer,
+    phone_channel_answer,
+)
 from app.services.voice_bot import (
     MAX_QUESTION_BYTES,
     MAX_VOICE_TURN_BYTES,
@@ -52,6 +58,7 @@ from app.services.voice_bot import (
     skips_reference,
     small_talk_prompt,
     spoken_reference,
+    unknown_fault_detail,
     voice_intent,
     voice_speech,
 )
@@ -201,7 +208,7 @@ async def _reference_turn(
             log.warning("voice reference lookup failed type=%s", type(error).__name__)
             lookup = None
         if dialogue.pending_question and dialogue.prepare_question:
-            return _ready_question(dialogue.pending_question), b""
+            return _prepare_question(dialogue.pending_question, dialogue), b""
         status = (
             "reference_found" if lookup and lookup.status == "found" else "reference_unavailable"
         )
@@ -277,6 +284,29 @@ def _ready_question(text: str) -> VoiceTurn:
     )
 
 
+def _prepare_question(text: str, dialogue: VoiceTurnRequest) -> VoiceTurn:
+    question = QuestionRequest(question=text).question
+    if dialogue.clarify_fault and is_fault_report(question):
+        if not has_fault_location(question):
+            return VoiceTurn(status="ask_fault_location", question=question)
+        if not has_fault_symptom(question):
+            return VoiceTurn(status="ask_fault_symptom", question=question)
+    return _ready_question(question)
+
+
+def _clarify_fault(text: str, pending: str, *, asking_location: bool) -> VoiceTurn:
+    if unknown_fault_detail(text):
+        if not asking_location:
+            return VoiceTurn(status="no_answer")
+        question = pending
+    else:
+        detail = f"\nУточнение клиента: {text.strip()[:1000]}"
+        question = pending[:2000 - len(detail)].rstrip() + detail
+    if asking_location and not has_fault_symptom(question):
+        return VoiceTurn(status="ask_fault_symptom", question=question)
+    return _ready_question(question)
+
+
 async def _confirmed_reference(session: AsyncSession, linkedid: str) -> VoiceReference | None:
     async with session.begin():
         raw = await session.scalar(select(Call.object_lookup).where(
@@ -314,18 +344,30 @@ async def _process_audio(
                 return VoiceTurn(status="small_talk", prompt=prompt), b""
         if intent != "question":
             return VoiceTurn(status=intent), b""
-        if dialogue is not None and dialogue.stage != "question" and session is not None:
+        if dialogue is not None and dialogue.stage in ("reference", "confirm_reference") and (
+            session is not None
+        ):
             reference_turn = await _reference_turn(question, dialogue, client, speech, session)
             if reference_turn is not None:
                 return reference_turn
 
-        history = dialogue.history if dialogue else []
-        if not has_spoken_question(question, history):
-            return VoiceTurn(status="repeat"), b""
         if requires_specialist(question):
             return VoiceTurn(status="operator"), b""
+        if dialogue is not None and dialogue.pending_question and dialogue.stage in (
+            "fault_location", "fault_symptom",
+        ):
+            return _clarify_fault(
+                question, dialogue.pending_question,
+                asking_location=dialogue.stage == "fault_location",
+            ), b""
+        history = dialogue.history if dialogue else []
+        if not has_spoken_question(question, history) and not (
+            dialogue and dialogue.clarify_fault and dialogue.prepare_question
+            and is_fault_report(question)
+        ):
+            return VoiceTurn(status="repeat"), b""
         if dialogue is not None and dialogue.prepare_question:
-            return _ready_question(question), b""
+            return _prepare_question(question, dialogue), b""
         return await _spoken_answer(question, history, client, speech)
 
 
