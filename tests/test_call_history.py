@@ -101,6 +101,7 @@ async def test_call_card_shows_bot_stages_and_processing_errors(monkeypatch, adm
         call_id=111, audio_kind="mix", transcription_status="failed",
         last_error="Запись недоступна",
         summary_status="pending", bitrix_routing_status="skipped",
+        transcript="[00:00] Сотрудник: Здравствуйте.\n[00:04] Клиент: Алло.",
     )
     events = [
         CallEvent(id=2, received_at=now, payload={
@@ -127,6 +128,8 @@ async def test_call_card_shows_bot_stages_and_processing_errors(monkeypatch, adm
     assert detail["outcome"] == "abandoned_queue"
     assert detail["bot_started_at"] is not None
     assert detail["transcription_error"] == "Запись недоступна"
+    assert detail["bitrix_skip_reason"] == "bot_only"
+    assert detail["transcript"] == "[00:00] Ася / АТС: Здравствуйте.\n[00:04] Клиент: Алло."
     assert [event["stage"] for event in detail["bot_events"]] == ["started", "api_error"]
     assert detail["bot_events"][1] == {
         "received_at": "2026-11-30T00:00:00Z", "stage": "api_error",

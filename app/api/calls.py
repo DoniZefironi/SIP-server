@@ -1,7 +1,7 @@
 import asyncio
 import re
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -24,6 +24,7 @@ from app.services.call_history import (
 )
 from app.services.journal import Direction, Outcome
 from app.services.phones import crm_phone_variants, normalize_phone
+from app.services.recording_queue import is_bot_only_recording
 from app.services.recordings import AudioKind, ready_recording, recording_info
 from app.services.savtassist import CallObjectLookup
 from app.services.summary_model import CallSummary
@@ -87,6 +88,7 @@ class CallDetail(CallOut):
     summary_error: str | None
     summary: CallSummary | None
     bitrix_routing_status: str | None
+    bitrix_skip_reason: Literal["bot_only"] | None
     bitrix_deliveries: list[DeliveryOut]
 
 
@@ -119,6 +121,7 @@ class NotFoundOut(BaseModel):
 
 _WAV_CONTENT = {"audio/wav": {"schema": {"type": "string", "format": "binary"}}}
 _EMPLOYEE_NUMBER = re.compile(r"(?:PJSIP/)?(\+?[0-9]{1,15})(?:@[A-Za-z0-9_.-]+)?", re.I)
+_LEGACY_STAFF_TURN = re.compile(r"(?m)^(\[\d+:\d{2}\]\s*)Сотрудник:")
 
 
 def _to_out(call: Call, voicemail_left: bool) -> CallOut:
@@ -228,6 +231,11 @@ async def get_call(
         ).all()
     bot_events = await _bot_events(call, session) if call.bot_started_at is not None else []
     voicemail_left = job is not None and job.audio_kind == "message"
+    transcript = job.transcript if job is not None else None
+    bot_only = job is not None and job.audio_kind == "mix" and is_bot_only_recording(call)
+    if transcript and bot_only and call.answered_at is None:
+        speaker = "Ася" if call.outcome == Outcome.BOT_ANSWERED else "Ася / АТС"
+        transcript = _LEGACY_STAFF_TURN.sub(rf"\g<1>{speaker}:", transcript)
     details = await run_in_threadpool(_to_out, call, voicemail_left)
     return CallDetail(
         **details.model_dump(),
@@ -236,11 +244,14 @@ async def get_call(
         bot_events=bot_events,
         transcription_status=job.transcription_status if job is not None else None,
         transcription_error=job.last_error if job is not None else None,
-        transcript=job.transcript if job is not None else None,
+        transcript=transcript,
         summary_status=job.summary_status if job is not None else None,
         summary_error=job.summary_error if job is not None else None,
         summary=job.summary if job is not None else None,
         bitrix_routing_status=job.bitrix_routing_status if job is not None else None,
+        bitrix_skip_reason=(
+            "bot_only" if bot_only and job.bitrix_routing_status == "skipped" else None
+        ),
         bitrix_deliveries=[DeliveryOut.model_validate(delivery) for delivery in deliveries],
     )
 

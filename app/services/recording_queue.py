@@ -21,18 +21,23 @@ _CONVERSATION_OUTCOMES = (Outcome.ANSWERED, Outcome.BOT_ANSWERED)
 _BOT_MISSED_OUTCOMES = (Outcome.ABANDONED_MENU, Outcome.ABANDONED_QUEUE)
 
 
+def is_bot_only_recording(call: Call) -> bool:
+    return call.outcome == Outcome.BOT_ANSWERED or (
+        call.bot_started_at is not None and call.outcome in _BOT_MISSED_OUTCOMES
+    )
+
+
 def _ready_jobs(calls: Sequence[Call], root: Path) -> list[dict[str, int | str]]:
     jobs = []
     for call in calls:
-        missed_after_bot = call.bot_started_at is not None and call.outcome in _BOT_MISSED_OUTCOMES
-        conversation = call.outcome in _CONVERSATION_OUTCOMES or missed_after_bot
+        bot_only = is_bot_only_recording(call)
+        conversation = call.outcome in _CONVERSATION_OUTCOMES or bot_only
         kind: AudioKind = "mix" if conversation else "message"
         if ready_recording(call, kind, root) is not None:
-            skip_delivery = call.outcome == Outcome.BOT_ANSWERED or missed_after_bot
             jobs.append({
                 "call_id": call.id,
                 "audio_kind": kind,
-                "bitrix_routing_status": "skipped" if skip_delivery else "pending",
+                "bitrix_routing_status": "skipped" if bot_only else "pending",
             })
     return jobs
 

@@ -141,8 +141,22 @@ if record_call not in sector:
 output_path.write_bytes(active)
 PY
 
-echo 'Обновляю приложение'
-docker compose up -d --build --no-deps app
+recording_provider=$(
+  docker compose --profile local-stt config --format json local-stt |
+    python3 -c '
+import json
+import sys
+
+worker = json.load(sys.stdin)["services"]["local-stt"]
+print(worker["environment"]["TELEPHONY_TRANSCRIPTION_PROVIDER"])
+'
+)
+services=(app)
+if [[ "$recording_provider" == local ]]; then
+  services+=(local-stt)
+fi
+printf 'Обновляю контейнеры %s\n' "${services[*]}"
+docker compose up -d --build --no-deps "${services[@]}"
 docker compose exec -T app python -m app.services.voice_bot "/tmp/$phrase_dir" </dev/null
 docker compose cp "app:/tmp/$phrase_dir/." "$work/" </dev/null
 
