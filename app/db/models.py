@@ -28,10 +28,17 @@ class Base(DeclarativeBase):
 
 class CallOutputSettings(Base):
     __tablename__ = "call_output_settings"
-    __table_args__ = (CheckConstraint("id = 1", name="ck_call_output_settings_singleton"),)
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_call_output_settings_singleton"),
+        CheckConstraint(
+            "bitrix_content IN ('summary', 'transcript')", name="ck_call_output_settings_content",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
-    enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    summary_enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    bitrix_enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    bitrix_content: Mapped[str] = mapped_column(String(10), server_default="summary")
 
 
 class AuthUser(Base):
@@ -204,7 +211,7 @@ class RecordingJob(Base):
 
 
 class BitrixDelivery(Base):
-    """Доставка одной выжимки в карточку CRM или личный чат."""
+    """Доставка выжимки или части диалога в CRM или личный чат."""
 
     __tablename__ = "bitrix_deliveries"
     __table_args__ = (
@@ -216,6 +223,7 @@ class BitrixDelivery(Base):
             "status IN ('pending', 'sending', 'sent', 'failed', 'uncertain')",
             name="ck_bitrix_deliveries_status",
         ),
+        CheckConstraint("part BETWEEN 1 AND parts", name="ck_bitrix_deliveries_parts"),
         Index("ix_bitrix_deliveries_due", "status", "next_attempt_at"),
     )
 
@@ -224,6 +232,9 @@ class BitrixDelivery(Base):
     )
     destination: Mapped[str] = mapped_column(String(7), primary_key=True)
     target_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    part: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="1")
+    parts: Mapped[int] = mapped_column(Integer, server_default="1")
+    transcript_part: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(9), server_default="pending")
     external_id: Mapped[int | None] = mapped_column(BigInteger)
     next_attempt_at: Mapped[datetime] = mapped_column(

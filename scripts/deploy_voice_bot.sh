@@ -100,6 +100,18 @@ if skip_block not in reception:
     position = start + start_events[0].end()
     active = active[:position] + skip_block + active[position:]
 
+start, end = context_bounds(active, "reception")
+closed_step = re.compile(
+    rb"(?m)^[ \t]*same[ \t]*=>[ \t]*n\(closed\),ExecIf\([^\r\n]*"
+    rb"Gosub\(voice-bot-pilot,s,1\(journal,_afterhours\)\)\)[ \t]*\r?$"
+)
+source_closed = closed_step.findall(source[source_start:source_end])
+reception = active[start:end]
+if len(source_closed) != 1 or len(closed_step.findall(reception)) != 1:
+    raise SystemExit("Не найдено условие запуска бота в нерабочее время в [reception].")
+replacement = source_closed[0] + (b"\r" if b"\r\n" in reception else b"")
+active = active[:start] + closed_step.sub(lambda _: replacement, reception) + active[end:]
+
 start, end = context_bounds(active, "sector")
 sector = active[start:end]
 source_start, source_end = context_bounds(source, "sector")
@@ -191,6 +203,7 @@ mv -fT -- "$candidate" "$extensions"
 if ! timeout 10s asterisk -rx 'dialplan reload' ||
    ! timeout 5s asterisk -rx 'dialplan show voice-bot-pilot' | grep -F "$agi_file" ||
    ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F 'savt-skip-bot/' ||
+   ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F '= "afterhours"' ||
    ! timeout 5s asterisk -rx 'dialplan show sub-record-incoming' | grep -F 'MixMonitor(' ||
    ! timeout 5s asterisk -rx 'dialplan show sector' | grep -F 'Gosub(sub-record-incoming,s,1(b))'; then
   cp -p -- "$backup" "$candidate"

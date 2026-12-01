@@ -1,17 +1,63 @@
 import json
-from unittest.mock import AsyncMock
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from app.config import Settings
-from app.db.models import Call
+from app.db.models import Call, CallOutputSettings, RecordingJob
 from app.services.bitrix import Bitrix, BitrixError, CallerCard
-from app.services.bitrix_delivery import _message, destinations
+from app.services.bitrix_delivery import _delivery_message, _message, destinations, route_next
 from app.services.yandexgpt import CallSummary
 
 _WEBHOOK = "https://portal.example/rest/1/test-hook/"
 _SUMMARY = CallSummary(topic="Уточнение сроков", agreements=[], next_steps=[], deal_code="26_127")
+
+
+async def test_routes_full_transcript_without_summary_and_keeps_all_parts(monkeypatch) -> None:
+    transcript = ("[00:02] Клиент: По проекту 26_127.\n" * 500) + "Сотрудник: До свидания."
+    call = Call(id=75, started_at=datetime.now(UTC))
+    job = RecordingJob(
+        call_id=call.id, transcription_status="completed", transcript=transcript,
+        summary_status="pending", summary=None,
+    )
+    settings = CallOutputSettings(
+        summary_enabled=False, bitrix_enabled=True, bitrix_content="transcript",
+    )
+    session = SimpleNamespace(
+        scalar=AsyncMock(return_value=settings),
+        execute=AsyncMock(return_value=Mock(first=lambda: (job, call))),
+        add_all=Mock(),
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    monkeypatch.setattr("app.services.bitrix_delivery.SessionLocal", SimpleNamespace(begin=begin))
+    client = AsyncMock(spec=Bitrix)
+    client.find_deal.return_value = 55
+    assert await route_next(client, Settings())
+    client.find_deal.assert_awaited_once_with(Settings().bitrix_deal_code_field, "26_127")
+    assert job.bitrix_routing_status == "resolved"
+    deliveries = session.add_all.call_args.args[0]
+    assert len(deliveries) > 1
+    assert "".join(delivery.transcript_part for delivery in deliveries) == transcript
+    for part, delivery in enumerate(deliveries, 1):
+        assert (delivery.part, delivery.parts, delivery.target_id) == (part, len(deliveries), 55)
+        message = _delivery_message(f"SAVT-CALL-75-1-PART-{part}", delivery, call, None)
+        assert f"часть {part}/{len(deliveries)}" in message
+        assert len(message.encode("utf-16-le")) // 2 < 20_000
+    assert "Сотрудник: До свидания." in message
+
+    settings.bitrix_enabled = False
+    settings.summary_enabled = True
+    session.execute.reset_mock()
+    assert not await route_next(client, Settings())
+    session.execute.assert_not_awaited()
 
 
 async def test_deal_and_all_distinct_contact_owners() -> None:
@@ -28,7 +74,7 @@ async def test_deal_and_all_distinct_contact_owners() -> None:
     )
     call = Call(caller="+375291234567", caller_raw="80291234567")
 
-    targets = await destinations(call, _SUMMARY, client, Settings())
+    targets = await destinations(call, _SUMMARY.deal_code, client, Settings())
 
     assert set(targets) == {("deal", 55), ("chat", 7), ("chat", 8)}
     assert targets["deal", 55] is None
@@ -56,7 +102,8 @@ async def test_confirmed_call_object_takes_priority_over_transcript_code() -> No
         }
     )
 
-    assert await destinations(call, _SUMMARY, client, Settings()) == {("deal", 4582): None}
+    targets = await destinations(call, _SUMMARY.deal_code, client, Settings())
+    assert targets == {("deal", 4582): None}
     client.find_deal.assert_not_awaited()
 
 
@@ -67,7 +114,9 @@ async def test_company_fallback_if_deal_and_contact_do_not_resolve() -> None:
     client.caller_cards.return_value = [CallerCard(31, "Компания", 8)]
     client.card_url.return_value = "https://portal.example/crm/company/details/31/"
 
-    targets = await destinations(Call(caller="+375291234567"), _SUMMARY, client, Settings())
+    targets = await destinations(
+        Call(caller="+375291234567"), _SUMMARY.deal_code, client, Settings(),
+    )
 
     assert targets == {
         ("company", 31): None,
@@ -81,10 +130,8 @@ async def test_company_fallback_if_deal_and_contact_do_not_resolve() -> None:
 
 async def test_hidden_number_uses_sector_recipient_without_creating_crm_card() -> None:
     client = AsyncMock(spec=Bitrix)
-    summary = _SUMMARY.model_copy(update={"deal_code": None})
-
     targets = await destinations(
-        Call(sector=4), summary, client, Settings(bitrix_sector_recipients={4: 19})
+        Call(sector=4), None, client, Settings(bitrix_sector_recipients={4: 19})
     )
 
     assert targets == {("chat", 19): "Кто звонил: номер скрыт или недоступен"}
@@ -94,10 +141,9 @@ async def test_hidden_number_uses_sector_recipient_without_creating_crm_card() -
 async def test_unknown_number_appears_in_chat_for_sector_recipient() -> None:
     client = AsyncMock(spec=Bitrix)
     client.find_by_phone.return_value = []
-    summary = _SUMMARY.model_copy(update={"deal_code": None})
     targets = await destinations(
         Call(caller="+375291234567", sector=4),
-        summary,
+        None,
         client,
         Settings(bitrix_sector_recipients={4: 19}),
     )

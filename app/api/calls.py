@@ -62,6 +62,8 @@ class DeliveryOut(BaseModel):
 
     destination: str
     target_id: int
+    part: int
+    parts: int
     status: str
     external_id: int | None
     last_error: str | None
@@ -221,7 +223,7 @@ async def get_call(
             await session.scalars(
                 select(BitrixDelivery)
                 .where(BitrixDelivery.call_id == call_id)
-                .order_by(BitrixDelivery.destination, BitrixDelivery.target_id)
+                .order_by(BitrixDelivery.destination, BitrixDelivery.target_id, BitrixDelivery.part)
             )
         ).all()
     bot_events = await _bot_events(call, session) if call.bot_started_at is not None else []

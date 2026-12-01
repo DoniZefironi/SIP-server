@@ -1,20 +1,23 @@
 import asyncio
 import logging
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import httpx
 from pydantic import ValidationError
 from sqlalchemy import select, true
+from sqlalchemy.orm import aliased
 
 from app.config import Settings
 from app.db.models import BitrixDelivery, Call, RecordingJob
 from app.db.session import SessionLocal
 from app.services.bitrix import Bitrix, BitrixError, positive_id
-from app.services.call_outputs import call_outputs_enabled
+from app.services.call_outputs import BitrixContent, read_call_output_settings
 from app.services.phones import crm_phone_variants
 from app.services.summarization import SummaryStatus
-from app.services.summary_model import CallSummary
+from app.services.summary_model import CallSummary, find_deal_code
+from app.services.transcription import Status as TranscriptionStatus
 
 log = logging.getLogger(__name__)
 _RETRY_DELAY = timedelta(seconds=20)
@@ -23,18 +26,19 @@ _REQUEST_TIMEOUT = 40
 _SEND_WINDOW = timedelta(seconds=90)
 _VERIFY_DELAY = timedelta(seconds=5)
 _INACTIVE_BBCODE = str.maketrans({"[": "［", "]": "］"})
+_TRANSCRIPT_PART_LENGTH = 8_000
 
 
 async def destinations(
-    call: Call, summary: CallSummary, client: Bitrix, settings: Settings
+    call: Call, deal_code: str | None, client: Bitrix, settings: Settings,
 ) -> dict[tuple[str, int], str | None]:
     deal = None
     if call.object_lookup and call.object_lookup.get("status") == "found":
         match = call.object_lookup.get("match")
         if isinstance(match, dict):
             deal = positive_id(match.get("bitrix_deal_id"))
-    if deal is None and summary.deal_code:
-        deal = await client.find_deal(settings.bitrix_deal_code_field, summary.deal_code)
+    if deal is None and deal_code:
+        deal = await client.find_deal(settings.bitrix_deal_code_field, deal_code)
 
     cards: set[tuple[str, int]] = set()
     owner_links: dict[int, list[str]] = defaultdict(list)
@@ -93,17 +97,56 @@ def _message(marker: str, summary: CallSummary, caller_details: str | None = Non
     return "\n".join([*header, *(line.translate(_INACTIVE_BBCODE) for line in lines)])
 
 
+def _transcript_parts(transcript: str) -> Iterator[str]:
+    start = 0
+    while start < len(transcript):
+        end = min(start + _TRANSCRIPT_PART_LENGTH, len(transcript))
+        if end < len(transcript):
+            line_end = transcript.rfind("\n", start, end)
+            if line_end >= start:
+                end = line_end + 1
+        yield transcript[start:end]
+        start = end
+
+
+def _delivery_message(
+    marker: str,
+    delivery: BitrixDelivery,
+    call: Call,
+    summary: dict[str, str | list[str] | None] | None,
+) -> str:
+    details = None
+    if delivery.destination == "chat":
+        details = delivery.caller_details or _caller_phone_line(call)
+    if delivery.transcript_part is None:
+        return _message(marker, CallSummary.model_validate(summary), details)
+    # Оставляем запас под заголовок и ссылки даже для символов с двумя кодовыми единицами UTF-16.
+    if details and len(details) > 1_000:
+        details = _caller_phone_line(call)
+    title = "Полный диалог звонка"
+    if delivery.parts > 1:
+        title += f" · часть {delivery.part}/{delivery.parts}"
+    lines = [marker, details, title, delivery.transcript_part.translate(_INACTIVE_BBCODE)]
+    return "\n".join(line for line in lines if line is not None)
+
+
 async def route_next(client: Bitrix, settings: Settings) -> bool:
     call_id = settings.process_call_id
     async with SessionLocal.begin() as session:
-        if not await call_outputs_enabled(session, lock=True):
+        outputs = await read_call_output_settings(session, lock=True)
+        if not outputs.bitrix_enabled:
             return False
+        send_transcript = outputs.bitrix_content == BitrixContent.TRANSCRIPT
+        ready = (
+            RecordingJob.transcription_status == TranscriptionStatus.COMPLETED
+            if send_transcript else RecordingJob.summary_status == SummaryStatus.COMPLETED
+        )
         row = (
             await session.execute(
                 select(RecordingJob, Call)
                 .join(Call, Call.id == RecordingJob.call_id)
                 .where(
-                    RecordingJob.summary_status == SummaryStatus.COMPLETED,
+                    ready,
                     RecordingJob.bitrix_routing_status == "pending",
                     RecordingJob.bitrix_route_due_at <= datetime.now(UTC),
                     RecordingJob.call_id == call_id if call_id is not None else true(),
@@ -118,9 +161,18 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
         job, call = row
 
         try:
-            summary = CallSummary.model_validate(job.summary)
+            if send_transcript:
+                transcript = job.transcript or ""
+                if not transcript.strip():
+                    job.bitrix_routing_status = "skipped"
+                    return True
+                deal_code = find_deal_code(transcript)
+                parts = list(_transcript_parts(transcript))
+            else:
+                deal_code = CallSummary.model_validate(job.summary).deal_code
+                parts = [None]
             async with asyncio.timeout(_REQUEST_TIMEOUT):
-                targets = await destinations(call, summary, client, settings)
+                targets = await destinations(call, deal_code, client, settings)
         except ValidationError:
             job.bitrix_routing_status = "failed"
             log.warning("Звонок %s: неверный формат сохранённой выжимки", call.id)
@@ -136,15 +188,15 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
                 log.warning("Звонок %s: не удалось выбрать адресатов Bitrix24 (%s)", call.id, error)
             return True
 
-        for (kind, target_id), caller_details in targets.items():
-            session.add(
-                BitrixDelivery(
-                    call_id=call.id,
-                    destination=kind,
-                    target_id=target_id,
-                    caller_details=caller_details,
-                )
+        session.add_all([
+            BitrixDelivery(
+                call_id=call.id, destination=kind, target_id=target_id,
+                caller_details=caller_details, part=part, parts=len(parts),
+                transcript_part=text,
             )
+            for (kind, target_id), caller_details in targets.items()
+            for part, text in enumerate(parts, 1)
+        ])
         job.bitrix_routing_status = "resolved" if targets else "skipped"
         return True
 
@@ -169,12 +221,20 @@ async def _reconcile(delivery: BitrixDelivery, client: Bitrix, marker: str) -> N
 async def deliver_next(client: Bitrix, call_id: int | None = None) -> bool:
     # Отправка проходит между двумя транзакциями задачи. Разрешение держим отдельно.
     async with SessionLocal.begin() as settings_session:
-        if not await call_outputs_enabled(settings_session, lock=True):
+        if not (await read_call_output_settings(settings_session, lock=True)).bitrix_enabled:
             return False
         return await _deliver_next(client, call_id)
 
 
 async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
+    earlier = aliased(BitrixDelivery)
+    waiting_for_earlier = select(earlier.part).where(
+        earlier.call_id == BitrixDelivery.call_id,
+        earlier.destination == BitrixDelivery.destination,
+        earlier.target_id == BitrixDelivery.target_id,
+        earlier.part < BitrixDelivery.part,
+        earlier.status.in_(("pending", "sending")),
+    ).exists()
     async with SessionLocal.begin() as session:
         row = (
             await session.execute(
@@ -185,12 +245,14 @@ async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
                     BitrixDelivery.status.in_(("pending", "sending")),
                     BitrixDelivery.next_attempt_at <= datetime.now(UTC),
                     BitrixDelivery.call_id == call_id if call_id is not None else true(),
+                    ~waiting_for_earlier,
                 )
                 .order_by(
                     BitrixDelivery.next_attempt_at,
                     BitrixDelivery.call_id,
                     BitrixDelivery.destination,
                     BitrixDelivery.target_id,
+                    BitrixDelivery.part,
                 )
                 .limit(1)
                 .with_for_update(of=BitrixDelivery, skip_locked=True)
@@ -200,14 +262,13 @@ async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
             return False
         delivery, call, summary = row
         marker = _marker(call)
+        if delivery.transcript_part is not None:
+            marker += f"-PART-{delivery.part}"
         if delivery.status == "sending":
             await _reconcile(delivery, client, marker)
             return True
         try:
-            caller_details = None
-            if delivery.destination == "chat":
-                caller_details = delivery.caller_details or _caller_phone_line(call)
-            message = _message(marker, CallSummary.model_validate(summary), caller_details)
+            message = _delivery_message(marker, delivery, call, summary)
         except ValidationError:
             delivery.status = "failed"
             delivery.last_error = "Неверный формат сохранённой выжимки"
@@ -215,7 +276,7 @@ async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
 
         delivery.status = "sending"
         delivery.next_attempt_at = datetime.now(UTC) + _SEND_WINDOW
-        key = (delivery.call_id, delivery.destination, delivery.target_id)
+        key = (delivery.call_id, delivery.destination, delivery.target_id, delivery.part)
 
     error = None
     external_id = None

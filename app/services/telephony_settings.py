@@ -1,5 +1,6 @@
 import re
 from datetime import date
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -31,6 +32,18 @@ _DEFAULTS = {
 _CLOCK = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
 _STATION_HOURS = re.compile(r"([01][0-9]|2[0-3])([0-5][0-9])-([01][0-9]|2[0-3])([0-5][0-9])")
 _MAX_SECONDS = 2**31 - 1
+
+
+class VoiceBotMode(StrEnum):
+    ALWAYS = "always"
+    AFTERHOURS = "afterhours"
+    OFF = "off"
+
+
+_VOICE_BOT_VALUES = {
+    VoiceBotMode.ALWAYS: "1", VoiceBotMode.AFTERHOURS: "afterhours", VoiceBotMode.OFF: "0",
+}
+_VOICE_BOT_MODES = {value: mode for mode, value in _VOICE_BOT_VALUES.items()}
 
 
 class TelephonySettings(BaseModel):
@@ -89,11 +102,12 @@ class StationSettings:
         await self._db.put(_FAMILY, _SETTINGS_KEY, _pack_settings(settings))
         return settings
 
-    async def voice_bot_enabled(self) -> bool:
-        return await self._db.get(_FAMILY, _VOICE_BOT_KEY) == "1"
+    async def voice_bot_mode(self) -> VoiceBotMode:
+        value = await self._db.get(_FAMILY, _VOICE_BOT_KEY)
+        return _VOICE_BOT_MODES.get(value or "", VoiceBotMode.OFF)
 
-    async def set_voice_bot_enabled(self, enabled: bool) -> None:
-        await self._db.put(_FAMILY, _VOICE_BOT_KEY, "1" if enabled else "0")
+    async def set_voice_bot_mode(self, mode: VoiceBotMode) -> None:
+        await self._db.put(_FAMILY, _VOICE_BOT_KEY, _VOICE_BOT_VALUES[mode])
 
     async def holidays(self) -> list[date]:
         values = await self._db.list_family(_HOLIDAYS)

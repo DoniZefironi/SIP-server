@@ -3,13 +3,13 @@ from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, computed_field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ami.client import AmiError
 from app.db.session import get_session
-from app.services.call_outputs import call_outputs_enabled, set_call_outputs_enabled
-from app.services.telephony_settings import StationSettings, TelephonySettings
+from app.services.call_outputs import BitrixContent, read_call_output_settings, update_call_outputs
+from app.services.telephony_settings import StationSettings, TelephonySettings, VoiceBotMode
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -18,12 +18,51 @@ class Holidays(BaseModel):
     dates: list[date]
 
 
-class VoiceBotSettings(BaseModel):
+class LegacyEnabledSetting(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: StrictBool
+
+
+class VoiceBotUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: VoiceBotMode
+
+
+class VoiceBotSettings(VoiceBotUpdate):
+    @computed_field
+    @property
+    def enabled(self) -> bool:
+        return self.mode != VoiceBotMode.OFF
 
 
 class CallOutputSettings(BaseModel):
-    enabled: StrictBool
+    model_config = ConfigDict(from_attributes=True)
+
+    summary_enabled: bool
+    bitrix_enabled: bool
+    bitrix_content: BitrixContent
+
+    @computed_field
+    @property
+    def enabled(self) -> bool:
+        return self.summary_enabled and self.bitrix_enabled
+
+
+class CallOutputUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary_enabled: StrictBool | None = None
+    bitrix_enabled: StrictBool | None = None
+    bitrix_content: BitrixContent | None = None
+
+    @model_validator(mode="after")
+    def require_changes(self) -> "CallOutputUpdate":
+        fields = self.model_fields_set
+        if not fields or any(getattr(self, key) is None for key in fields):
+            raise ValueError("Укажите хотя бы одну настройку без null")
+        return self
 
 
 async def _station(request: Request) -> AsyncIterator[StationSettings]:
@@ -54,28 +93,39 @@ async def save_settings(settings: TelephonySettings, station: Station) -> Teleph
 
 @router.get("/voice-bot")
 async def read_voice_bot(station: Station) -> VoiceBotSettings:
-    """Прочитать общий выключатель Аси."""
-    return VoiceBotSettings(enabled=await station.voice_bot_enabled())
+    """Прочитать режим Аси."""
+    return VoiceBotSettings(mode=await station.voice_bot_mode())
 
 
 @router.put("/voice-bot")
-async def save_voice_bot(settings: VoiceBotSettings, station: Station) -> VoiceBotSettings:
-    """Применить общий выключатель Аси для новых звонков."""
-    await station.set_voice_bot_enabled(settings.enabled)
-    return settings
+async def save_voice_bot(
+    settings: VoiceBotUpdate | LegacyEnabledSetting, station: Station,
+) -> VoiceBotSettings:
+    """Применить режим Аси для новых звонков."""
+    if isinstance(settings, LegacyEnabledSetting):
+        mode = VoiceBotMode.ALWAYS if settings.enabled else VoiceBotMode.OFF
+    else:
+        mode = settings.mode
+    await station.set_voice_bot_mode(mode)
+    return VoiceBotSettings(mode=mode)
 
 
 @router.get("/call-outputs")
 async def read_call_outputs(session: Database) -> CallOutputSettings:
-    """Прочитать общий выключатель выжимок и доставки звонков в Bitrix24."""
-    return CallOutputSettings(enabled=await call_outputs_enabled(session))
+    """Прочитать настройки выжимок и отправки звонков в Bitrix24."""
+    return CallOutputSettings.model_validate(await read_call_output_settings(session))
 
 
 @router.put("/call-outputs")
-async def save_call_outputs(settings: CallOutputSettings, session: Database) -> CallOutputSettings:
-    """Приостановить или возобновить выжимки и доставку звонков в Bitrix24."""
-    await set_call_outputs_enabled(session, settings.enabled)
-    return settings
+async def save_call_outputs(
+    settings: CallOutputUpdate | LegacyEnabledSetting, session: Database,
+) -> CallOutputSettings:
+    """Изменить одну или несколько настроек выжимок и доставки звонков."""
+    if isinstance(settings, LegacyEnabledSetting):
+        changes = {"summary_enabled": settings.enabled, "bitrix_enabled": settings.enabled}
+    else:
+        changes = settings.model_dump(exclude_none=True)
+    return CallOutputSettings.model_validate(await update_call_outputs(session, changes))
 
 
 @router.get("/holidays")

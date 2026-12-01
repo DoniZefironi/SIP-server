@@ -1,9 +1,10 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from app.ami.astdb import AstDB
+from app.db.models import CallOutputSettings
 from app.db.session import get_session
 from app.main import app
 from app.services.telephony_settings import StationSettings
@@ -94,15 +95,17 @@ async def test_voice_bot_switch_uses_the_existing_astdb_flag(station: Station) -
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as api:
-        assert (await api.get(url)).json() == {"enabled": False}
+        assert (await api.get(url)).json() == {"mode": "off", "enabled": False}
         assert (await api.put(url, json={"enabled": "false"})).status_code == 422
         assert not station.writes
 
-        for enabled, value in ((True, "1"), (False, "0")):
-            response = await api.put(url, json={"enabled": enabled})
+        for mode, value in (("always", "1"), ("afterhours", "afterhours"), ("off", "0")):
+            response = await api.put(url, json={"mode": mode})
             assert response.status_code == 200
             assert station.values["savt", "voice_bot_enabled"] == value
-            assert (await api.get(url)).json() == {"enabled": enabled}
+            assert (await api.get(url)).json() == {"mode": mode, "enabled": mode != "off"}
+
+        assert (await api.put(url, json={"enabled": True})).json()["mode"] == "always"
 
         assert station.values["savt", "department_routes"] == "keep"
         station.connected = False
@@ -122,16 +125,30 @@ async def test_call_outputs_switch_uses_database_without_asterisk(monkeypatch) -
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as api:
         url = "/api/settings/call-outputs"
-        database.scalar.return_value = True
-        assert (await api.get(url)).json() == {"enabled": True}
+        database.scalar.return_value = CallOutputSettings(
+            summary_enabled=True, bitrix_enabled=True, bitrix_content="summary",
+        )
+        assert (await api.get(url)).json() == {
+            "enabled": True, "summary_enabled": True, "bitrix_enabled": True,
+            "bitrix_content": "summary",
+        }
         assert (await api.put(url, json={"enabled": "false"})).status_code == 422
-        database.execute.assert_not_awaited()
+        assert (await api.put(url, json={"summary_enabled": None})).status_code == 422
+        assert (await api.put(url, json={})).status_code == 422
+        database.scalars.assert_not_awaited()
 
-        result = await api.put(url, json={"enabled": False})
+        database.scalars.return_value = Mock(one=lambda: CallOutputSettings(
+            summary_enabled=False, bitrix_enabled=True, bitrix_content="transcript",
+        ))
+        result = await api.put(url, json={"summary_enabled": False, "bitrix_content": "transcript"})
         assert result.status_code == 200
-        assert result.json() == {"enabled": False}
-        statement = database.execute.call_args.args[0]
-        assert statement.compile().params["enabled"] is False
+        assert result.json() == {
+            "enabled": False, "summary_enabled": False, "bitrix_enabled": True,
+            "bitrix_content": "transcript",
+        }
+        statement = database.scalars.call_args.args[0]
+        assert "bitrix_enabled = excluded.bitrix_enabled" not in str(statement)
+        assert statement.compile().params["summary_enabled"] is False
         database.commit.assert_awaited_once()
 
 
