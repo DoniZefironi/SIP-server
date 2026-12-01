@@ -100,7 +100,7 @@ async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> boo
     # Локальная работа не создаёт внешней операции. До её окончания держим блокировку строки.
     # При остановке процесса PostgreSQL откатит транзакцию, следующий запуск увидит ту же задачу.
     async with SessionLocal.begin() as session:
-        job = await _next_job(session, settings.process_call_id)
+        job = await _next_job(session)
         if job is None:
             return False
         call = await session.get(Call, job.call_id)
@@ -148,9 +148,8 @@ async def run_local_transcription(settings: Settings) -> None:
             f"({type(error).__name__}). Запустите подготовку модели."
         ) from None
     log.info(
-        "Локальное распознавание: модель %s, звонок %s",
+        "Локальное распознавание: модель %s, вся очередь",
         settings.local_stt_model,
-        settings.process_call_id or "вся очередь",
     )
     try:
         while True:

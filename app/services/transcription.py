@@ -7,7 +7,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import httpx
-from sqlalchemy import select, true
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -143,7 +143,7 @@ def _bot_before_ms(call: Call) -> int | None:
     return milliseconds if milliseconds > 0 else None
 
 
-async def _next_job(session: AsyncSession, call_id: int | None = None) -> RecordingJob | None:
+async def _next_job(session: AsyncSession) -> RecordingJob | None:
     return await session.scalar(
         select(RecordingJob)
         .where(
@@ -151,7 +151,6 @@ async def _next_job(session: AsyncSession, call_id: int | None = None) -> Record
                 (Status.PENDING, Status.SUBMITTING, Status.PROCESSING)
             ),
             RecordingJob.next_attempt_at <= datetime.now(UTC),
-            RecordingJob.call_id == call_id if call_id is not None else true(),
         )
         .order_by(RecordingJob.next_attempt_at, RecordingJob.call_id)
         .limit(1)
@@ -161,7 +160,7 @@ async def _next_job(session: AsyncSession, call_id: int | None = None) -> Record
 
 async def transcribe_next(settings: Settings, client: SpeechKit) -> bool:
     async with SessionLocal.begin() as session:
-        job = await _next_job(session, settings.process_call_id)
+        job = await _next_job(session)
         if job is None:
             return False
         if job.transcription_status == Status.SUBMITTING:
@@ -195,7 +194,7 @@ async def transcribe_next(settings: Settings, client: SpeechKit) -> bool:
 
 async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
     async with SessionLocal.begin() as session:
-        job = await _next_job(session, settings.process_call_id)
+        job = await _next_job(session)
         if job is None:
             return False
         if job.transcription_status == Status.SUBMITTING:

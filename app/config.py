@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import PositiveInt, SecretStr, field_validator
+from pydantic import AliasChoices, Field, PositiveInt, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -40,7 +40,6 @@ class Settings(BaseSettings):
     speechkit_enabled: bool = False
     speechkit_api_key: SecretStr = SecretStr("")
     transcription_provider: TranscriptionProvider | None = None
-    process_call_id: PositiveInt | None = None
     local_stt_model: str = "small"
     summary_provider: Literal["yandex", "aiai"] = "yandex"
     yandexgpt_enabled: bool = False
@@ -54,6 +53,10 @@ class Settings(BaseSettings):
     aiai_tts_model: str = "eleven-flash-v2.5"
     aiai_tts_voice: str = "lily"
     bitrix_enabled: bool = False
+    bitrix_test_call_id: PositiveInt | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TELEPHONY_BITRIX_TEST_CALL_ID", "TELEPHONY_PROCESS_CALL_ID"),
+    )
     bitrix_directory_enabled: bool = False
     bitrix_contacts_enabled: bool = True
     bitrix_webhook_url: SecretStr = SecretStr("")
@@ -72,7 +75,7 @@ class Settings(BaseSettings):
     sector_numbers: dict[int, str] = {}
     employee_names: dict[str, str] = {}
 
-    @field_validator("process_call_id", mode="before")
+    @field_validator("bitrix_test_call_id", mode="before")
     @classmethod
     def _empty_call_id(cls, value: object) -> object:
         return None if value == "" else value

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 import httpx
-from sqlalchemy import select, true
+from sqlalchemy import select
 
 from app.config import Settings
 from app.db.models import RecordingJob
@@ -41,7 +41,7 @@ def _fail_or_retry(job: RecordingJob, error: SummaryError) -> None:
     log.warning("Не удалось составить выжимку звонка %s: %s", job.call_id, error)
 
 
-async def summarize_next(client: ChatSummary, call_id: int | None = None) -> bool:
+async def summarize_next(client: ChatSummary) -> bool:
     async with SessionLocal.begin() as session:
         if not (await read_call_output_settings(session, lock=True)).summary_enabled:
             return False
@@ -51,7 +51,6 @@ async def summarize_next(client: ChatSummary, call_id: int | None = None) -> boo
                 RecordingJob.transcription_status == TranscriptionStatus.COMPLETED,
                 RecordingJob.summary_status == SummaryStatus.PENDING,
                 RecordingJob.summary_next_attempt_at <= datetime.now(UTC),
-                RecordingJob.call_id == call_id if call_id is not None else true(),
             )
             .order_by(RecordingJob.summary_next_attempt_at, RecordingJob.call_id)
             .limit(1)
@@ -120,7 +119,7 @@ async def run_summarization(settings: Settings) -> None:
         while True:
             worked = False
             try:
-                worked = await summarize_next(client, settings.process_call_id)
+                worked = await summarize_next(client)
             except Exception:
                 log.exception("Не удалось обработать задачу составления выжимки")
             await asyncio.sleep(1 if worked else 3)

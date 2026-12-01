@@ -131,7 +131,7 @@ def _delivery_message(
 
 
 async def route_next(client: Bitrix, settings: Settings) -> bool:
-    call_id = settings.process_call_id
+    call_id = settings.bitrix_test_call_id
     async with SessionLocal.begin() as session:
         outputs = await read_call_output_settings(session, lock=True)
         if not outputs.bitrix_enabled:
@@ -185,7 +185,10 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
                 job.bitrix_route_attempts += 1
             else:
                 job.bitrix_routing_status = "failed"
-                log.warning("Звонок %s: не удалось выбрать адресатов Bitrix24 (%s)", call.id, error)
+                reason = str(error) if isinstance(error, BitrixError) else "Истекло время ожидания"
+                log.warning(
+                    "Звонок %s: не удалось выбрать адресатов Bitrix24 (%s)", call.id, reason,
+                )
             return True
 
         session.add_all([
@@ -198,6 +201,8 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
             for part, text in enumerate(parts, 1)
         ])
         job.bitrix_routing_status = "resolved" if targets else "skipped"
+        if not targets:
+            log.info("Для звонка %s не найдены получатели Bitrix24", call.id)
         return True
 
 
@@ -296,6 +301,10 @@ async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
             delivery.external_id = external_id
             delivery.status = "sent"
             delivery.last_error = None
+            log.info(
+                "Bitrix24: отправка звонка %s подтверждена, %s, часть %s, ID %s",
+                key[0], key[1], key[3], external_id,
+            )
             return True
 
         delivery.last_error = str(error)
@@ -322,11 +331,16 @@ async def run_bitrix_delivery(settings: Settings) -> None:
             log.error("Bitrix24: %s", error)
             return
 
+        log.info(
+            "Доставка в Bitrix24: %s",
+            f"тестовый звонок {settings.bitrix_test_call_id}"
+            if settings.bitrix_test_call_id is not None else "вся очередь",
+        )
         while True:
             worked = False
             try:
                 routed = await route_next(client, settings)
-                delivered = await deliver_next(client, settings.process_call_id)
+                delivered = await deliver_next(client, settings.bitrix_test_call_id)
                 worked = routed or delivered
             except Exception as error:
                 # Не выводим текст исключения, в котором может оказаться URL вебхука.

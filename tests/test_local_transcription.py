@@ -16,14 +16,22 @@ def test_local_recordings_override_cloud_bot_settings() -> None:
         _env_file=None,
         speech_provider="aiai",
         transcription_provider="local",
-        process_call_id="",
     )
     assert settings.recording_transcription_provider == "local"
-    assert settings.process_call_id is None
     assert settings.speech_provider == "aiai"
 
 
-async def test_local_worker_saves_dialogue_for_selected_call(tmp_path, monkeypatch) -> None:
+def test_legacy_call_id_applies_only_to_bitrix_and_new_setting_has_priority(monkeypatch) -> None:
+    monkeypatch.delenv("TELEPHONY_BITRIX_TEST_CALL_ID", raising=False)
+    monkeypatch.setenv("TELEPHONY_PROCESS_CALL_ID", "17")
+    assert Settings(_env_file=None).bitrix_test_call_id == 17
+    monkeypatch.setenv("TELEPHONY_BITRIX_TEST_CALL_ID", "42")
+    assert Settings(_env_file=None).bitrix_test_call_id == 42
+    monkeypatch.setenv("TELEPHONY_BITRIX_TEST_CALL_ID", "")
+    assert Settings(_env_file=None).bitrix_test_call_id is None
+
+
+async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, monkeypatch) -> None:
     base = tmp_path / "call"
     client_speech = b"\x01\x00" * 8000
     (tmp_path / "call-client.wav").write_bytes(
@@ -64,8 +72,8 @@ async def test_local_worker_saves_dialogue_for_selected_call(tmp_path, monkeypat
 
     session = Session()
 
-    async def next_job(current_session, call_id):
-        assert current_session is session and call_id == 17
+    async def next_job(current_session):
+        assert current_session is session
         return job
 
     @asynccontextmanager
@@ -77,9 +85,10 @@ async def test_local_worker_saves_dialogue_for_selected_call(tmp_path, monkeypat
     settings = Settings(
         _env_file=None,
         transcription_provider="local",
-        process_call_id=17,
+        TELEPHONY_BITRIX_TEST_CALL_ID=42,
         recordings_dir=tmp_path,
     )
+    assert settings.bitrix_test_call_id == 42
     assert await local_transcription.transcribe_local_next(settings, LocalWhisper(Model()))
     assert job.transcription_status == Status.COMPLETED
     assert job.transcript == (

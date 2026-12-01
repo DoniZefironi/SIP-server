@@ -8,13 +8,59 @@ import httpx
 import pytest
 
 from app.config import Settings
-from app.db.models import Call, CallOutputSettings, RecordingJob
+from app.db.models import BitrixDelivery, Call, CallOutputSettings, RecordingJob
 from app.services.bitrix import Bitrix, BitrixError, CallerCard
-from app.services.bitrix_delivery import _delivery_message, _message, destinations, route_next
+from app.services.bitrix_delivery import (
+    _delivery_message,
+    _message,
+    deliver_next,
+    destinations,
+    route_next,
+)
 from app.services.yandexgpt import CallSummary
 
 _WEBHOOK = "https://portal.example/rest/1/test-hook/"
 _SUMMARY = CallSummary(topic="Уточнение сроков", agreements=[], next_steps=[], deal_code="26_127")
+
+
+@pytest.mark.parametrize("status", [200, 403])
+async def test_bitrix_delivery_stores_receipt_or_rejection(monkeypatch, status) -> None:
+    call = Call(id=75, started_at=datetime.now(UTC))
+    delivery = BitrixDelivery(call_id=75, destination="chat", target_id=245, part=1,
+                              status="pending")
+    state = CallOutputSettings(summary_enabled=True, bitrix_enabled=True, bitrix_content="summary")
+    session = SimpleNamespace(
+        scalar=AsyncMock(return_value=state),
+        execute=AsyncMock(return_value=Mock(first=lambda: (delivery, call, _SUMMARY.model_dump()))),
+        get=AsyncMock(return_value=delivery),
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    monkeypatch.setattr("app.services.bitrix_delivery.SessionLocal", SimpleNamespace(begin=begin))
+
+    def respond(request):
+        assert request.url.path.endswith("/im.message.add.json")
+        body = json.loads(request.content)
+        assert body["DIALOG_ID"] == "245"
+        assert body["MESSAGE"].startswith("SAVT-CALL-75-")
+        assert "Уточнение сроков" in body["MESSAGE"]
+        response = {"result": 363295} if status == 200 else {"error": "DENIED"}
+        return httpx.Response(status, json=response)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert await deliver_next(Bitrix(http, _WEBHOOK), call_id=75)
+
+    session.get.assert_awaited_once_with(BitrixDelivery, (75, "chat", 245, 1), with_for_update=True)
+    assert 75 in session.execute.call_args.args[0].compile().params.values()
+    if status == 200:
+        assert delivery.status == "sent"
+        assert delivery.external_id == 363295 and delivery.last_error is None
+    else:
+        assert delivery.status == "failed" and delivery.external_id is None
+        assert "HTTP 403" in delivery.last_error
 
 
 async def test_routes_full_transcript_without_summary_and_keeps_all_parts(monkeypatch) -> None:
