@@ -98,7 +98,7 @@ def _build_directory(
         )
         employee = Employee(
             id=employee_id,
-            name=name or f"Сотрудник {employee_id}",
+            name=name or "Сотрудник",
             position=_text(user, "WORK_POSITION"),
             photo_url=_text(user, "PERSONAL_PHOTO"),
         )

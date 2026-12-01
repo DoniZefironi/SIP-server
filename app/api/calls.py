@@ -1,5 +1,7 @@
 import asyncio
 import re
+from collections import defaultdict
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -7,14 +9,14 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.config import get_settings
 from app.db.models import BitrixContact, BitrixDelivery, Call, CallEvent, RecordingJob
 from app.db.session import get_session
-from app.services.bitrix import Bitrix, BitrixError
+from app.services.bitrix import Bitrix, BitrixError, positive_id
 from app.services.call_history import (
     TAB_CONDITIONS,
     VOICEMAIL_LEFT,
@@ -63,6 +65,8 @@ class DeliveryOut(BaseModel):
 
     destination: str
     target_id: int
+    target_name: str | None = None
+    target_url: str | None = None
     part: int
     parts: int
     status: str
@@ -78,7 +82,10 @@ class BotEventOut(BaseModel):
 
 
 class CallDetail(CallOut):
+    caller_name: str | None = None
     object_lookup: CallObjectLookup | None
+    bitrix_deal_name: str | None = None
+    bitrix_deal_url: str | None = None
     bot_started_at: datetime | None
     bot_events: list[BotEventOut]
     transcription_status: str | None
@@ -214,7 +221,7 @@ async def count_calls(
     responses={404: {"model": NotFoundOut, "description": "Звонок не найден"}},
 )
 async def get_call(
-    call_id: int, session: Annotated[AsyncSession, Depends(get_session)]
+    call_id: int, request: Request, session: Annotated[AsyncSession, Depends(get_session)]
 ) -> CallDetail:
     call = await session.get(Call, call_id)
     if call is None:
@@ -237,9 +244,30 @@ async def get_call(
         speaker = "Ася" if call.outcome == Outcome.BOT_ANSWERED else "Ася / АТС"
         transcript = _LEGACY_STAFF_TURN.sub(rf"\g<1>{speaker}:", transcript)
     details = await run_in_threadpool(_to_out, call, voicemail_left)
+    lookup = CallObjectLookup.model_validate(call.object_lookup) if call.object_lookup else None
+    deal_id = positive_id(lookup.match.bitrix_deal_id) if lookup and lookup.match else None
+    bitrix: Bitrix | None = getattr(request.app.state, "bitrix", None)
+    contact_ids = {
+        delivery.target_id for delivery in deliveries if delivery.destination == "contact"
+    }
+    number = call.caller or normalize_phone(call.caller_raw)
+    contacts = await _saved_contacts(session, contact_ids, number)
+    callers = [contact.name for contact in contacts if number in contact.phones]
+    target_names = await _delivery_target_names(bitrix, deliveries, contacts, deal_id)
+    out_deliveries = []
+    for delivery in deliveries:
+        kind, id_ = delivery.destination, delivery.target_id
+        item = DeliveryOut.model_validate(delivery)
+        item.target_name = target_names.get((kind, id_))
+        if bitrix is not None and kind != "chat":
+            item.target_url = bitrix.card_url(kind, id_)
+        out_deliveries.append(item)
     return CallDetail(
         **details.model_dump(),
-        object_lookup=call.object_lookup,
+        caller_name=callers[0] if len(callers) == 1 else None,
+        object_lookup=lookup,
+        bitrix_deal_name=target_names.get(("deal", deal_id)) if deal_id is not None else None,
+        bitrix_deal_url=bitrix.card_url("deal", deal_id) if bitrix and deal_id else None,
         bot_started_at=call.bot_started_at,
         bot_events=bot_events,
         transcription_status=job.transcription_status if job is not None else None,
@@ -252,8 +280,45 @@ async def get_call(
         bitrix_skip_reason=(
             "bot_only" if bot_only and job.bitrix_routing_status == "skipped" else None
         ),
-        bitrix_deliveries=[DeliveryOut.model_validate(delivery) for delivery in deliveries],
+        bitrix_deliveries=out_deliveries,
     )
+
+
+async def _saved_contacts(
+    session: AsyncSession, ids: set[int], number: str | None,
+) -> Sequence[BitrixContact]:
+    conditions = []
+    if ids:
+        conditions.append(BitrixContact.id.in_(ids))
+    if number is not None:
+        conditions.append(BitrixContact.phones.any_() == number)
+    if not conditions:
+        return []
+    return (await session.scalars(select(BitrixContact).where(or_(*conditions)))).all()
+
+
+async def _delivery_target_names(
+    bitrix: Bitrix | None,
+    deliveries: Sequence[BitrixDelivery],
+    contacts: Sequence[BitrixContact],
+    deal_id: int | None,
+) -> dict[tuple[str, int], str]:
+    names = {("contact", contact.id): contact.name for contact in contacts}
+    if bitrix is None:
+        return names
+    missing: dict[str, set[int]] = defaultdict(set)
+    for delivery in deliveries:
+        kind, id_ = delivery.destination, delivery.target_id
+        if (kind, id_) not in names:
+            missing[kind].add(id_)
+    if deal_id is not None:
+        missing["deal"].add(deal_id)
+    results = await asyncio.gather(*(
+        bitrix.target_names(kind, ids) for kind, ids in missing.items()
+    ))
+    for kind, result in zip(missing, results, strict=True):
+        names.update(((kind, id_), name) for id_, name in result.items())
+    return names
 
 
 async def _bot_events(call: Call, session: AsyncSession) -> list[BotEventOut]:

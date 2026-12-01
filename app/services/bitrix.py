@@ -11,6 +11,8 @@ _ENTITY_TYPES = {"deal": 2, "contact": 3, "company": 4}
 _LIMIT_ERRORS = {"QUERY_LIMIT_EXCEEDED", "OPERATION_TIME_LIMIT"}
 _WEBHOOK_PATH = re.compile(r"/rest/[0-9]+/[A-Za-z0-9_-]+/?")
 _NUMBERED_CUSTOM_FIELD = re.compile(r"UF_CRM_([0-9]+)_([0-9]+)")
+_TARGET_NAMES_TTL = 300
+_TARGET_NAMES_LIMIT = 2048
 
 
 class BitrixError(Exception):
@@ -55,6 +57,7 @@ class Bitrix:
         self._http = http
         self._rate_lock = asyncio.Lock()
         self._next_request = 0.0
+        self._target_names: dict[tuple[str, int], tuple[float, str | None]] = {}
 
     async def _call(
         self, method: str, payload: dict[str, Any], *, writing: bool = False
@@ -187,13 +190,53 @@ class Bitrix:
     def card_url(self, kind: str, card_id: int) -> str:
         return str(self._portal.copy_with(path=f"/crm/{kind}/details/{card_id}/"))
 
+    async def target_names(self, kind: str, ids: set[int]) -> dict[int, str]:
+        now = time.monotonic()
+        names = {}
+        missing = []
+        for id_ in sorted(ids):
+            cached = self._target_names.get((kind, id_))
+            if cached is None or cached[0] <= now:
+                missing.append(id_)
+            elif cached[1]:
+                names[id_] = cached[1]
+        if not missing:
+            return names
+
+        try:
+            async with asyncio.timeout(4):
+                if kind == "chat":
+                    found = await self._user_names(missing)
+                else:
+                    found = {card.id: card.label for card in await self.caller_cards(kind, missing)}
+        except (BitrixError, TimeoutError):
+            # Имена дополняют карточку, доступ к журналу от справочника не зависит.
+            return names
+
+        expires = time.monotonic() + _TARGET_NAMES_TTL
+        for id_ in missing:
+            self._target_names[(kind, id_)] = (expires, found.get(id_))
+        while len(self._target_names) > _TARGET_NAMES_LIMIT:
+            self._target_names.pop(next(iter(self._target_names)))
+        return names | found
+
+    async def _user_names(self, ids: list[int]) -> dict[int, str]:
+        names = {}
+        fields = ("LAST_NAME", "NAME", "SECOND_NAME")
+        for offset in range(0, len(ids), 50):
+            wanted = ids[offset : offset + 50]
+            users = await self.directory_pages(
+                "user.get", {"filter": {"ID": wanted}, "select": ["ID", *fields]},
+            )
+            for user in users:
+                id_ = positive_id(user.get("ID"))
+                if id_ is not None and id_ in wanted and (name := _label(user, fields)):
+                    names[id_] = name
+        return names
+
     async def caller_cards(self, kind: str, ids: list[int]) -> list[CallerCard]:
-        if kind == "contact":
-            name_fields = ("name", "lastName")
-            fallback = "Контакт"
-        else:
-            name_fields = ("title",)
-            fallback = "Компания"
+        name_fields = ("name", "lastName") if kind == "contact" else ("title",)
+        fallback = {"contact": "Контакт", "company": "Компания", "deal": "Сделка"}[kind]
         cards = []
         for offset in range(0, len(ids), 50):
             batch = ids[offset : offset + 50]
@@ -209,15 +252,10 @@ class Bitrix:
                 card_id = positive_id(item.get("id"))
                 if card_id is None or card_id not in batch:
                     continue
-                label = " ".join(
-                    part.strip()
-                    for field in name_fields
-                    if isinstance(part := item.get(field), str) and part.strip()
-                )
                 cards.append(
                     CallerCard(
                         card_id,
-                        label or f"{fallback} {card_id}",
+                        _label(item, name_fields) or fallback,
                         positive_id(item.get("assignedById")),
                     )
                 )
@@ -270,3 +308,10 @@ def _items(body: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise BitrixError("Bitrix24 вернул неверный список карточек")
     return items
+
+
+def _label(item: dict[str, Any], fields: tuple[str, ...]) -> str:
+    return " ".join(
+        part.strip() for field in fields
+        if isinstance(part := item.get(field), str) and part.strip()
+    )

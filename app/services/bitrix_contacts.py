@@ -43,7 +43,7 @@ def _contact_values(item: dict[str, Any], synced_at: datetime) -> dict[str, Any]
         and (number := normalize_phone(raw)) is not None
     })
     return {
-        "id": contact_id, "name": name or f"Контакт {contact_id}",
+        "id": contact_id, "name": name or "Контакт",
         "phones": phones, "synced_at": synced_at,
     }
 

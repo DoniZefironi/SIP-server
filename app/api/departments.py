@@ -110,7 +110,7 @@ def _item(
         status = CallState.IN_CALL if count else CallState.IDLE
     return DepartmentItem(
         id=department_id,
-        name=department.name if department is not None else f"Отдел {department_id}",
+        name=department.name if department is not None else "Отдел недоступен",
         parent_id=department.parent_id if department is not None else None,
         directory_present=department is not None,
         employee_count=len(directory.employees.get(department_id, [])),

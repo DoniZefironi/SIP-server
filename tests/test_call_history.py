@@ -1,3 +1,4 @@
+import json
 import re
 import wave
 from datetime import UTC, datetime, timedelta
@@ -8,9 +9,10 @@ import pytest
 from sqlalchemy import create_engine, select
 
 from app.config import Settings
-from app.db.models import Call, CallEvent, RecordingJob
+from app.db.models import BitrixContact, BitrixDelivery, Call, CallEvent, RecordingJob
 from app.db.session import get_session
 from app.main import app
+from app.services.bitrix import Bitrix
 from app.services.call_history import history_conditions
 from app.services.journal import Outcome
 
@@ -135,6 +137,75 @@ async def test_call_card_shows_bot_stages_and_processing_errors(monkeypatch, adm
         "received_at": "2026-11-30T00:00:00Z", "stage": "api_error",
         "endpoint": "voice-answer", "http_status": 502,
     }
+
+
+@pytest.mark.parametrize("user_status", [200, 403])
+async def test_call_card_names_saved_delivery_targets(monkeypatch, admin_session, user_status):
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    phone = "+375296081350"
+    call = Call(
+        id=120, direction="incoming", started_at=now, ended_at=now, sector_by_default=False,
+        caller=phone, object_lookup={"status": "found", "number": "25_125", "match": {
+            "kind": "project", "project_id": 9, "project_number": "25_125",
+            "cabinet_id": None, "cabinet_number": None, "bitrix_deal_id": "42",
+        }},
+    )
+    job = RecordingJob(call_id=120, audio_kind="mix", bitrix_routing_status="resolved")
+    contact = BitrixContact(id=8903, name="Тест SAVTAssist", phones=[phone])
+    deliveries = [BitrixDelivery(
+        call_id=120, destination=kind, target_id=id_, part=1, parts=1,
+        status="sent", external_id=index,
+    ) for index, (kind, id_) in enumerate((
+        ("chat", 245), ("contact", 8903), ("company", 19), ("deal", 42),
+    ), 1)]
+
+    async def db_session():
+        yield AsyncMock(
+            get=AsyncMock(side_effect=[call, job]),
+            scalars=AsyncMock(side_effect=[
+                Mock(all=lambda: deliveries), Mock(all=lambda: [contact]),
+            ]),
+        )
+
+    visited = []
+
+    def respond(request):
+        params = json.loads(request.content)
+        if request.url.path.endswith("user.get.json"):
+            assert params["filter"] == {"ID": [245]}
+            visited.append("user")
+            return httpx.Response(user_status, json={"result": [
+                {"ID": "245", "NAME": "Ирина", "LAST_NAME": "Иванова"},
+                {"ID": "246", "NAME": "Не связана со звонком"},
+            ]})
+        kind = params["entityTypeId"]
+        id_, title = {2: (42, "Поставка шкафа"), 4: (19, "Компания клиента")}[kind]
+        assert params["filter"] == {"@id": [id_]}
+        visited.append(kind)
+        return httpx.Response(200, json={"result": {"items": [{"id": id_, "title": title}]}})
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api,
+    ):
+        bitrix = Bitrix(http, "https://crm.test/rest/1/test-hook/")
+        monkeypatch.setattr(app.state, "bitrix", bitrix, raising=False)
+        for _ in range(2):
+            response = await api.get("/api/calls/120")
+            assert response.status_code == 200 and "test-hook" not in response.text
+            data = response.json()
+            assert data["caller_name"] == "Тест SAVTAssist"
+            assert data["bitrix_deal_name"] == "Поставка шкафа"
+            rows = {item["destination"]: item for item in data["bitrix_deliveries"]}
+            assert rows["chat"]["target_name"] == ("Иванова Ирина" if user_status == 200 else None)
+            assert rows["chat"]["external_id"] == 1 and rows["chat"]["status"] == "sent"
+            assert rows["contact"]["target_name"] == "Тест SAVTAssist"
+            assert rows["contact"]["target_url"] == "https://crm.test/crm/contact/details/8903/"
+            assert rows["company"]["target_name"] == "Компания клиента"
+            assert rows["deal"]["target_name"] == "Поставка шкафа"
+    assert visited.count(2) == visited.count(4) == 1
+    assert visited.count("user") == (1 if user_status == 200 else 2)
 
 
 def test_number_search_matches_partial_formatted_and_original_numbers():

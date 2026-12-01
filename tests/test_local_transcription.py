@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from unittest.mock import call as mock_call
 
 from app.config import Settings
 from app.db.models import Call, RecordingJob
@@ -96,3 +99,40 @@ async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, m
     )
     assert job.dialogue_channels is True
     assert job.summary_status == "pending"
+
+
+async def test_compare_models_reuses_same_tracks_without_saving_results(monkeypatch, capsys):
+    settings = Settings(_env_file=None, transcription_provider="local")
+    recording = Call(id=17, outcome=Outcome.ANSWERED)
+    job = RecordingJob(call_id=17, audio_kind="mix", transcript="Сохранённый текст")
+    session = SimpleNamespace(get=AsyncMock(side_effect=[job, recording]))
+    paths = [Path("client.wav"), Path("staff.wav")]
+    small, medium = object(), object()
+
+    @asynccontextmanager
+    async def open_session():
+        yield session
+
+    monkeypatch.setattr(local_transcription, "SessionLocal", open_session)
+    monkeypatch.setattr(local_transcription, "engine", SimpleNamespace(dispose=AsyncMock()))
+    monkeypatch.setattr(local_transcription, "recording_paths", Mock(return_value=paths))
+    load = AsyncMock(side_effect=[small, medium])
+    recognize = AsyncMock(side_effect=["Текст small", "Текст medium"])
+    monkeypatch.setattr(local_transcription, "_open_model", load)
+    monkeypatch.setattr(local_transcription, "recognize_tracks", recognize)
+
+    await local_transcription.compare_local_transcription(
+        settings, 17, ["small", "medium"], vad_filter=False,
+    )
+
+    assert load.await_args_list == [
+        mock_call("small", vad_filter=False), mock_call("medium", vad_filter=False),
+    ]
+    assert recognize.await_args_list == [
+        mock_call(small, paths, staff_label="Сотрудник", bot_before_ms=None),
+        mock_call(medium, paths, staff_label="Сотрудник", bot_before_ms=None),
+    ]
+    assert job.transcript == "Сохранённый текст"
+    output = capsys.readouterr().out
+    assert "Дорожек для распознавания: 2" in output
+    assert "Текст small" in output and "Текст medium" in output

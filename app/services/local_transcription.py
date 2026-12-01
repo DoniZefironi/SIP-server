@@ -8,7 +8,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 from app.config import Settings, get_settings
-from app.db.models import Call
+from app.db.models import Call, RecordingJob
 from app.db.session import SessionLocal, engine
 from app.services.recording_transcript import (
     Phrase,
@@ -52,16 +52,17 @@ def _segment_phrases(segment: "Segment") -> Iterator[Phrase]:
 
 
 class LocalWhisper:
-    def __init__(self, model: "WhisperModel") -> None:
+    def __init__(self, model: "WhisperModel", *, vad_filter: bool = True) -> None:
         self._model = model
+        self._vad_filter = vad_filter
 
     def _recognize(self, audio: bytes, with_phrases: bool) -> list[Phrase]:
         segments, _ = self._model.transcribe(
             io.BytesIO(audio),
             language="ru",
-            vad_filter=True,
+            vad_filter=self._vad_filter,
             word_timestamps=with_phrases,
-            vad_parameters=_DIALOGUE_VAD_PARAMETERS if with_phrases else None,
+            vad_parameters=_DIALOGUE_VAD_PARAMETERS if self._vad_filter and with_phrases else None,
         )
         return [
             phrase for segment in segments for phrase in _segment_phrases(segment) if phrase.text
@@ -94,6 +95,18 @@ def _load_model(model_name: str) -> "WhisperModel":
         download_root=str(MODEL_CACHE),
         local_files_only=True,
     )
+
+
+async def _open_model(model_name: str, *, vad_filter: bool = True) -> LocalWhisper:
+    try:
+        return LocalWhisper(
+            await asyncio.to_thread(_load_model, model_name), vad_filter=vad_filter,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        raise SystemExit(
+            f"Не удалось загрузить локальную модель {model_name} "
+            f"({type(error).__name__}). Запустите подготовку модели."
+        ) from None
 
 
 async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> bool:
@@ -140,13 +153,7 @@ async def run_local_transcription(settings: Settings) -> None:
         raise SystemExit(
             "Для локального распознавания задайте TELEPHONY_TRANSCRIPTION_PROVIDER=local"
         )
-    try:
-        client = LocalWhisper(await asyncio.to_thread(_load_model, settings.local_stt_model))
-    except (ImportError, OSError, RuntimeError, ValueError) as error:
-        raise SystemExit(
-            f"Не удалось загрузить локальную модель {settings.local_stt_model} "
-            f"({type(error).__name__}). Запустите подготовку модели."
-        ) from None
+    client = await _open_model(settings.local_stt_model)
     log.info(
         "Локальное распознавание: модель %s, вся очередь",
         settings.local_stt_model,
@@ -163,16 +170,63 @@ async def run_local_transcription(settings: Settings) -> None:
         await engine.dispose()
 
 
+async def compare_local_transcription(
+    settings: Settings, call_id: int, models: list[str], *, vad_filter: bool,
+) -> None:
+    """Проверить распознавание одной записи, не меняя сохранённые результаты."""
+    try:
+        async with SessionLocal() as session:
+            job = await session.get(RecordingJob, call_id)
+            call = await session.get(Call, call_id)
+            if call is None or job is None:
+                raise SystemExit(f"Звонок {call_id} или задача обработки записи не найдены")
+            paths = await asyncio.to_thread(
+                recording_paths, call, job.audio_kind, settings.recordings_dir,
+            )
+            staff_label = _staff_label(call)
+            bot_before_ms = _bot_before_ms(call)
+
+        print(f"Звонок {call_id}. Дорожек для распознавания: {len(paths)}", flush=True)
+        for model in dict.fromkeys(models):
+            client = await _open_model(model, vad_filter=vad_filter)
+            started = perf_counter()
+            transcript = await recognize_tracks(
+                client, paths, staff_label=staff_label, bot_before_ms=bot_before_ms,
+            )
+            del client
+            vad = "с VAD" if vad_filter else "без VAD"
+            print(f"\n{model} · {vad} · {perf_counter() - started:.1f} с", flush=True)
+            print(transcript or "Речь не распознана", flush=True)
+    except RecordingError as error:
+        raise SystemExit(str(error)) from None
+    finally:
+        await engine.dispose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Локальное распознавание записей звонков")
-    parser.add_argument("command", choices=("download", "run"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    download = commands.add_parser("download", help="Подготовить локальную модель")
+    download.add_argument("--model")
+    commands.add_parser("run", help="Запустить обработку очереди")
+    compare = commands.add_parser("compare", help="Проверить модели на записи одного звонка")
+    compare.add_argument("call_id", type=int)
+    compare.add_argument("--models", nargs="+")
+    compare.add_argument("--without-vad", action="store_true")
+    args = parser.parse_args()
     settings = get_settings()
     logging.basicConfig(level=settings.log_level.upper())
-    if parser.parse_args().command == "download":
+    if args.command == "download":
         from faster_whisper.utils import download_model
 
-        download_model(settings.local_stt_model, cache_dir=str(MODEL_CACHE))
-        log.info("Модель %s подготовлена", settings.local_stt_model)
+        model = args.model or settings.local_stt_model
+        download_model(model, cache_dir=str(MODEL_CACHE))
+        log.info("Модель %s подготовлена", model)
+    elif args.command == "compare":
+        asyncio.run(compare_local_transcription(
+            settings, args.call_id, args.models or [settings.local_stt_model, "medium"],
+            vad_filter=not args.without_vad,
+        ))
     else:
         asyncio.run(run_local_transcription(settings))
 
