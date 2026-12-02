@@ -13,6 +13,7 @@ from app.services.bitrix import Bitrix, BitrixError, CallerCard
 from app.services.bitrix_delivery import (
     _delivery_message,
     _message,
+    _reconcile,
     deliver_next,
     destinations,
     route_next,
@@ -23,8 +24,9 @@ _WEBHOOK = "https://portal.example/rest/1/test-hook/"
 _SUMMARY = CallSummary(topic="Уточнение сроков", agreements=[], next_steps=[], deal_code="26_127")
 
 
+@pytest.mark.parametrize("bot_id", [None, 339])
 @pytest.mark.parametrize("status", [200, 403])
-async def test_bitrix_delivery_stores_receipt_or_rejection(monkeypatch, status) -> None:
+async def test_bitrix_delivery_stores_receipt_or_rejection(monkeypatch, status, bot_id) -> None:
     call = Call(id=75, started_at=datetime.now(UTC))
     delivery = BitrixDelivery(call_id=75, destination="chat", target_id=245, part=1,
                               status="pending")
@@ -42,25 +44,96 @@ async def test_bitrix_delivery_stores_receipt_or_rejection(monkeypatch, status) 
     monkeypatch.setattr("app.services.bitrix_delivery.SessionLocal", SimpleNamespace(begin=begin))
 
     def respond(request):
-        assert request.url.path.endswith("/im.message.add.json")
         body = json.loads(request.content)
-        assert body["DIALOG_ID"] == "245"
-        assert body["MESSAGE"].startswith("SAVT-CALL-75-")
-        assert "Уточнение сроков" in body["MESSAGE"]
-        response = {"result": 363295} if status == 200 else {"error": "DENIED"}
+        if bot_id is None:
+            assert request.url.path.endswith("/im.message.add.json")
+            assert body["DIALOG_ID"] == "245"
+            message, result = body["MESSAGE"], 363295
+        else:
+            assert request.url.path.endswith("/imbot.v2.Chat.Message.send.json")
+            assert (body["botId"], body["botToken"], body["dialogId"]) == (339, "test-bot", "245")
+            message, result = body["fields"]["message"], {"id": 363295}
+        assert message.startswith("SAVT-CALL-75-")
+        assert "Уточнение сроков" in message
+        response = {"result": result} if status == 200 else {"error": "DENIED"}
         return httpx.Response(status, json=response)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        assert await deliver_next(Bitrix(http, _WEBHOOK), call_id=75)
+        client = Bitrix(http, _WEBHOOK, bot_id=bot_id, bot_token="test-bot" if bot_id else "")
+        assert await deliver_next(client, call_id=75)
 
     session.get.assert_awaited_once_with(BitrixDelivery, (75, "chat", 245, 1), with_for_update=True)
     assert 75 in session.execute.call_args.args[0].compile().params.values()
+    assert delivery.sender_bot_id == bot_id
     if status == 200:
         assert delivery.status == "sent"
         assert delivery.external_id == 363295 and delivery.last_error is None
     else:
         assert delivery.status == "failed" and delivery.external_id is None
         assert "HTTP 403" in delivery.last_error
+
+
+async def test_bot_delivery_without_receipt_stays_uncertain() -> None:
+    delivery = BitrixDelivery(
+        destination="chat", target_id=245, sender_bot_id=339, status="sending",
+    )
+    bitrix = AsyncMock(spec=Bitrix)
+    await _reconcile(delivery, bitrix, "SAVT-CALL-75-1")
+    assert delivery.status == "uncertain"
+    bitrix.find_sent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["contact", "deal"])
+async def test_service_webhook_posts_and_checks_crm_comment(kind) -> None:
+    def respond(request):
+        assert request.url.path.startswith("/rest/7/test-service/")
+        if request.url.path.endswith("crm.timeline.comment.add.json"):
+            assert json.loads(request.content)["fields"] == {
+                "ENTITY_TYPE": kind, "ENTITY_ID": 8903, "COMMENT": "marker\nТекст",
+            }
+            return httpx.Response(200, json={"result": 71})
+        assert request.url.path.endswith("crm.timeline.comment.list.json")
+        return httpx.Response(200, json={"result": [{"ID": 71, "COMMENT": "marker\nТекст"}]})
+
+    service = "https://portal.example/rest/7/test-service/"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        bitrix = Bitrix(
+            http, _WEBHOOK, bot_id=339, bot_token="test-bot", crm_write_webhook=service,
+        )
+        assert await bitrix.send(kind, 8903, "marker\nТекст") == 71
+        assert await bitrix.find_sent(kind, 8903, "marker") == 71
+
+
+async def test_bot_config_never_uses_personal_webhook_for_new_crm_comments(monkeypatch) -> None:
+    state = CallOutputSettings(summary_enabled=True, bitrix_enabled=True, bitrix_content="summary")
+    session = SimpleNamespace(
+        scalar=AsyncMock(return_value=state),
+        execute=AsyncMock(return_value=Mock(first=lambda: None)),
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    monkeypatch.setattr("app.services.bitrix_delivery.SessionLocal", SimpleNamespace(begin=begin))
+    respond = Mock(
+        side_effect=AssertionError("Новый комментарий не должен уйти через личный вебхук"),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = Bitrix(http, _WEBHOOK, bot_id=339, bot_token="test-bot")
+        with pytest.raises(BitrixError, match="вебхук служебного пользователя"):
+            await client.send("contact", 8903, "marker")
+        assert not await deliver_next(client)
+        params = session.execute.call_args.args[0].compile().params
+        assert "chat" in params.values()
+        assert "sending" in params.values()
+    respond.assert_not_called()
+
+
+async def test_service_webhook_requires_another_user() -> None:
+    async with httpx.AsyncClient() as http:
+        with pytest.raises(ValueError, match="принадлежать служебному пользователю"):
+            Bitrix(http, _WEBHOOK, crm_write_webhook="https://portal.example/rest/1/other-hook/")
 
 
 async def test_routes_full_transcript_without_summary_and_keeps_all_parts(monkeypatch) -> None:

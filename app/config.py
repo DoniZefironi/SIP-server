@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     bitrix_directory_enabled: bool = False
     bitrix_contacts_enabled: bool = True
     bitrix_webhook_url: SecretStr = SecretStr("")
+    bitrix_bot_id: PositiveInt | None = None
+    bitrix_bot_token: SecretStr = SecretStr("")
+    bitrix_crm_write_webhook_url: SecretStr = SecretStr("")
     bitrix_deal_code_field: str = "UF_CRM_1730705809359"
     bitrix_sector_recipients: dict[int, int] = {}
     bitrix_default_recipient: int | None = None

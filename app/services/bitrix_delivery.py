@@ -207,6 +207,11 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
 
 
 async def _reconcile(delivery: BitrixDelivery, client: Bitrix, marker: str) -> None:
+    if delivery.sender_bot_id is not None:
+        # История пользователя вебхука относится к другому диалогу, чем личный чат бота.
+        delivery.status = "uncertain"
+        delivery.last_error = "Проверьте диалог сотрудника с ботом Bitrix24"
+        return
     try:
         async with asyncio.timeout(_REQUEST_TIMEOUT):
             external_id = await client.find_sent(delivery.destination, delivery.target_id, marker)
@@ -250,6 +255,8 @@ async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
                     BitrixDelivery.status.in_(("pending", "sending")),
                     BitrixDelivery.next_attempt_at <= datetime.now(UTC),
                     BitrixDelivery.call_id == call_id if call_id is not None else true(),
+                    (BitrixDelivery.destination == "chat") | (BitrixDelivery.status == "sending")
+                    if not client.crm_writes_enabled else true(),
                     ~waiting_for_earlier,
                 )
                 .order_by(
@@ -280,6 +287,7 @@ async def _deliver_next(client: Bitrix, call_id: int | None) -> bool:
             return True
 
         delivery.status = "sending"
+        delivery.sender_bot_id = client.bot_id if delivery.destination == "chat" else None
         delivery.next_attempt_at = datetime.now(UTC) + _SEND_WINDOW
         key = (delivery.call_id, delivery.destination, delivery.target_id, delivery.part)
 
@@ -326,11 +334,18 @@ async def run_bitrix_delivery(settings: Settings) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     async with httpx.AsyncClient(timeout=25) as http:
         try:
-            client = Bitrix(http, settings.bitrix_webhook_url.get_secret_value())
+            client = Bitrix(
+                http, settings.bitrix_webhook_url.get_secret_value(),
+                bot_id=settings.bitrix_bot_id,
+                bot_token=settings.bitrix_bot_token.get_secret_value().strip(),
+                crm_write_webhook=settings.bitrix_crm_write_webhook_url.get_secret_value().strip(),
+            )
         except ValueError as error:
             log.error("Bitrix24: %s", error)
             return
 
+        if not client.crm_writes_enabled:
+            log.warning("Комментарии CRM ожидают вебхук служебного пользователя Bitrix24")
         log.info(
             "Доставка в Bitrix24: %s",
             f"тестовый звонок {settings.bitrix_test_call_id}"

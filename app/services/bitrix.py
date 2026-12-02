@@ -37,36 +37,65 @@ def positive_id(value: object) -> int | None:
     return None
 
 
+def _webhook_url(webhook: str) -> httpx.URL:
+    try:
+        url = httpx.URL(webhook.strip())
+    except httpx.InvalidURL:
+        raise ValueError("Нужен HTTPS URL входящего вебхука Bitrix24") from None
+    if (
+        url.scheme != "https"
+        or not url.host
+        or url.userinfo
+        or url.query
+        or url.fragment
+        or not _WEBHOOK_PATH.fullmatch(url.path)
+    ):
+        raise ValueError("Нужен HTTPS URL входящего вебхука Bitrix24")
+    return url
+
+
 class Bitrix:
-    def __init__(self, http: httpx.AsyncClient, webhook: str) -> None:
-        try:
-            url = httpx.URL(webhook.strip())
-        except httpx.InvalidURL:
-            raise ValueError("Нужен HTTPS URL входящего вебхука Bitrix24") from None
-        if (
-            url.scheme != "https"
-            or not url.host
-            or url.userinfo
-            or url.query
-            or url.fragment
-            or not _WEBHOOK_PATH.fullmatch(url.path)
-        ):
-            raise ValueError("Нужен HTTPS URL входящего вебхука Bitrix24")
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        webhook: str,
+        *,
+        bot_id: int | None = None,
+        bot_token: str = "",
+        crm_write_webhook: str = "",
+    ) -> None:
+        url = _webhook_url(webhook)
+        crm_url = _webhook_url(crm_write_webhook) if crm_write_webhook else url
+        if crm_url.copy_with(path="/") != url.copy_with(path="/"):
+            raise ValueError("Вебхук для комментариев должен вести на тот же портал Bitrix24")
+        if crm_write_webhook and crm_url.path.split("/")[2] == url.path.split("/")[2]:
+            raise ValueError(
+                "Вебхук для комментариев должен принадлежать служебному пользователю Bitrix24"
+            )
         self._base = str(url).rstrip("/")
+        self._crm_write_base = str(crm_url).rstrip("/")
         self._portal = url.copy_with(path="/")
         self._http = http
         self._rate_lock = asyncio.Lock()
         self._next_request = 0.0
         self._target_names: dict[tuple[str, int], tuple[float, str | None]] = {}
+        if (bot_id is None) != (not bot_token):
+            raise ValueError(
+                "Укажите TELEPHONY_BITRIX_BOT_ID и TELEPHONY_BITRIX_BOT_TOKEN вместе"
+            )
+        self.bot_id = bot_id
+        self._bot_token = bot_token
+        self.crm_writes_enabled = bot_id is None or bool(crm_write_webhook)
 
     async def _call(
-        self, method: str, payload: dict[str, Any], *, writing: bool = False
+        self, method: str, payload: dict[str, Any], *,
+        writing: bool = False, base: str | None = None,
     ) -> dict[str, Any]:
         async with self._rate_lock:
             await asyncio.sleep(max(0, self._next_request - time.monotonic()))
             self._next_request = time.monotonic() + 0.55
         try:
-            response = await self._http.post(f"{self._base}/{method}.json", json=payload)
+            response = await self._http.post(f"{base or self._base}/{method}.json", json=payload)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             raise BitrixError("Не удалось подключиться к Bitrix24", retryable=True) from None
         except httpx.RequestError:
@@ -87,7 +116,10 @@ class Bitrix:
                 f"Bitrix24 вернул HTTP {status}", retryable=not writing, uncertain=writing
             )
         if not response.is_success or (isinstance(body, dict) and "error" in body):
-            raise BitrixError(f"Bitrix24 отклонил запрос ({method}, HTTP {status})")
+            detail = ""
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,59}", code):
+                detail = f", {code}"
+            raise BitrixError(f"Bitrix24 отклонил запрос ({method}, HTTP {status}{detail})")
         if not isinstance(body, dict) or "result" not in body:
             raise BitrixError("Неожиданный ответ Bitrix24", uncertain=writing)
         return body
@@ -261,15 +293,42 @@ class Bitrix:
                 )
         return cards
 
+    async def register_telephony_bot(self, token: str) -> int:
+        """Зарегистрировать бота уведомлений без отправки сообщений."""
+        result = (await self._call("imbot.v2.Bot.register", {"fields": {
+            "code": "savt_telephony_notifications", "botToken": token,
+            "properties": {"name": "SAVT Телефония", "workPosition": "Уведомления о звонках"},
+            "type": "bot", "eventMode": "fetch",
+        }}, writing=True))["result"]
+        bot = result.get("bot") if isinstance(result, dict) else None
+        bot_id = positive_id(bot.get("id")) if isinstance(bot, dict) else None
+        if bot_id is None:
+            raise BitrixError("Битрикс24 не подтвердил ID бота", uncertain=True)
+        return bot_id
+
     async def send(self, kind: str, target_id: int, message: str) -> int:
-        if kind == "chat":
+        send_as_bot = kind == "chat" and self.bot_id is not None
+        if send_as_bot:
+            method = "imbot.v2.Chat.Message.send"
+            payload = {
+                "botId": self.bot_id, "botToken": self._bot_token, "dialogId": str(target_id),
+                "fields": {"message": message, "urlPreview": False},
+            }
+        elif kind == "chat":
             method = "im.message.add"
             payload = {"DIALOG_ID": str(target_id), "MESSAGE": message, "URL_PREVIEW": "N"}
         else:
+            if not self.crm_writes_enabled:
+                raise BitrixError("Для комментариев CRM нужен вебхук служебного пользователя")
             method = "crm.timeline.comment.add"
             payload = {"fields": {"ENTITY_TYPE": kind, "ENTITY_ID": target_id, "COMMENT": message}}
-        body = await self._call(method, payload, writing=True)
-        external_id = positive_id(body["result"])
+        body = await self._call(
+            method, payload, writing=True, base=self._crm_write_base if kind != "chat" else None,
+        )
+        result = body["result"]
+        if send_as_bot:
+            result = result.get("id") if isinstance(result, dict) else None
+        external_id = positive_id(result)
         if external_id is None:
             raise BitrixError("В ответе Bitrix24 нет ID отправленной записи", uncertain=True)
         return external_id
@@ -290,6 +349,7 @@ class Bitrix:
                     "order": {"ID": "DESC"},
                     "select": ["ID", "COMMENT"],
                 },
+                base=self._crm_write_base,
             )
             entries = body["result"]
             text_key, id_key = "COMMENT", "ID"

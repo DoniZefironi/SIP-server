@@ -237,6 +237,7 @@ class BitrixDelivery(Base):
     transcript_part: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(9), server_default="pending")
     external_id: Mapped[int | None] = mapped_column(BigInteger)
+    sender_bot_id: Mapped[int | None] = mapped_column(BigInteger)
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
