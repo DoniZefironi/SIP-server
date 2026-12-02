@@ -89,11 +89,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         recording_task = asyncio.create_task(run_recording_queue(settings), name="recording-queue")
 
     transcription_task: asyncio.Task[None] | None = None
-    if settings.recording_transcription_provider in ("speechkit", "aiai"):
+    if settings.recording_transcription_provider in ("speechkit", "aiai", "vibecode"):
         transcription_task = asyncio.create_task(run_transcription(settings), name="transcription")
 
     summary_task: asyncio.Task[None] | None = None
-    if settings.summary_provider == "aiai" or settings.yandexgpt_enabled:
+    if settings.summary_provider in ("aiai", "vibecode") or settings.yandexgpt_enabled:
         summary_task = asyncio.create_task(run_summarization(settings), name="summarization")
 
     bitrix_task: asyncio.Task[None] | None = None

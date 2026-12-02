@@ -5,7 +5,7 @@ import wave
 import httpx
 
 from app.config import Settings
-from app.services.recording_transcript import Phrase
+from app.services.recording_transcript import Phrase, parse_audio_transcription
 
 _MAX_SPEECH_BYTES = 8_000_000
 _WAV_FORMAT = (1, 2, 8000)
@@ -40,25 +40,6 @@ def mono_wav(pcm: bytes, rate: int = 8000) -> bytes:
         wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         wav.writeframes(pcm)
     return buffer.getvalue()
-
-
-def _phrases(data: dict, text: str) -> list[Phrase]:
-    segments = data.get("segments")
-    if not isinstance(segments, list):
-        if text:
-            raise ValueError("missing segments")
-        return []
-    phrases = []
-    for segment in segments:
-        start = float(segment["start"])
-        if not 0 <= start <= 24 * 60 * 60:
-            raise ValueError("invalid timestamp")
-        phrase = segment["text"].strip()
-        if phrase:
-            phrases.append(Phrase(round(start * 1000), phrase))
-    if text and not phrases:
-        raise ValueError("missing phrases")
-    return phrases
 
 
 def _is_phone_wav(content: bytes) -> bool:
@@ -139,9 +120,7 @@ class AiaiSpeech:
             files={"file": ("call.wav", audio, "audio/wav")},
         )
         try:
-            data = response.json()
-            text = data["text"].strip()
-            return text, _phrases(data, text) if with_phrases else []
+            return parse_audio_transcription(response.json(), with_phrases=with_phrases)
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
             raise AiaiError("AIAI.BY вернул некорректную расшифровку или таймкоды") from error
 

@@ -6,7 +6,8 @@ from pydantic import AliasChoices, Field, PositiveInt, SecretStr, field_validato
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
-type TranscriptionProvider = Literal["off", "speechkit", "aiai", "local"]
+type CloudSpeechProvider = Literal["speechkit", "aiai"]
+type TranscriptionProvider = Literal["off", "speechkit", "aiai", "local", "vibecode"]
 
 
 class Settings(BaseSettings):
@@ -36,12 +37,13 @@ class Settings(BaseSettings):
     maintenance_enabled: bool = True
     maintenance_interval: float = 3600.0
     recording_queue_enabled: bool = True
-    speech_provider: Literal["speechkit", "aiai"] = "speechkit"
+    speech_provider: CloudSpeechProvider = "speechkit"
+    voice_stt_provider: Literal["speechkit", "aiai", "vibecode"] | None = None
     speechkit_enabled: bool = False
     speechkit_api_key: SecretStr = SecretStr("")
     transcription_provider: TranscriptionProvider | None = None
     local_stt_model: str = "small"
-    summary_provider: Literal["yandex", "aiai"] = "yandex"
+    summary_provider: Literal["yandex", "aiai", "vibecode"] = "yandex"
     yandexgpt_enabled: bool = False
     yandexgpt_folder_id: str = ""
     yandexgpt_api_key: SecretStr = SecretStr("")
@@ -52,6 +54,9 @@ class Settings(BaseSettings):
     aiai_recording_stt_model: str = "whisper-1"
     aiai_tts_model: str = "eleven-flash-v2.5"
     aiai_tts_voice: str = "lily"
+    vibecode_api_key: SecretStr = SecretStr("")
+    vibecode_summary_model: str = "bitrix/bitrixgpt-5.5"
+    vibecode_stt_model: str = "bitrix/bitrixgpt-5.6-transcribe"
     bitrix_enabled: bool = False
     bitrix_test_call_id: PositiveInt | None = Field(
         default=None,

@@ -15,9 +15,15 @@ from app.db.models import Call, RecordingJob
 from app.db.session import SessionLocal
 from app.services.aiai import AiaiError, AiaiSpeech
 from app.services.journal import Outcome
-from app.services.recording_transcript import RecordingError, recognize_tracks, recording_paths
+from app.services.recording_transcript import (
+    RecordingError,
+    RecordingRecognizer,
+    recognize_tracks,
+    recording_paths,
+)
 from app.services.recordings import ready_recording, stereo_wav
 from app.services.speechkit import SpeechKit, SpeechKitError
+from app.services.vibecode import VibecodeError, VibecodeRecognizer
 
 log = logging.getLogger(__name__)
 
@@ -192,13 +198,13 @@ async def transcribe_next(settings: Settings, client: SpeechKit) -> bool:
     return True
 
 
-async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
+async def _transcribe_cloud_next(settings: Settings, client: RecordingRecognizer) -> bool:
     async with SessionLocal.begin() as session:
         job = await _next_job(session)
         if job is None:
             return False
         if job.transcription_status == Status.SUBMITTING:
-            _fail_or_retry(job, AiaiError("Отправка прервалась до сохранения расшифровки"))
+            _fail_or_retry(job, RecordingError("Отправка прервалась до сохранения расшифровки"))
             return True
         call = await session.get(Call, job.call_id)
         if call is None:
@@ -226,7 +232,7 @@ async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
                 client, paths, staff_label=staff_label, bot_before_ms=bot_before_ms,
             )
     except TimeoutError:
-        error = AiaiError("Результат отправки в AIAI.BY неизвестен: истекло время ожидания")
+        error = RecordingError("Истекло время ожидания облачной расшифровки")
     except (AiaiError, RecordingError) as exc:
         error = exc
 
@@ -246,13 +252,15 @@ async def _transcribe_aiai_next(settings: Settings, client: AiaiSpeech) -> bool:
 async def run_transcription(settings: Settings) -> None:
     provider = settings.recording_transcription_provider
     async with httpx.AsyncClient(timeout=30) as http:
-        if provider == "aiai":
+        if provider in ("aiai", "vibecode"):
             try:
-                client = AiaiSpeech(http, settings)
-            except AiaiError as error:
+                client = VibecodeRecognizer(http, settings) if provider == "vibecode" else (
+                    AiaiSpeech(http, settings)
+                )
+            except (AiaiError, VibecodeError) as error:
                 log.error("%s", error)
                 return
-            transcribe = _transcribe_aiai_next
+            transcribe = _transcribe_cloud_next
         else:
             key = settings.speechkit_api_key.get_secret_value().strip()
             if not key:

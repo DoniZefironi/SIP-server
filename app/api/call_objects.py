@@ -29,6 +29,7 @@ from app.services.savtassist import (
     SavtAssist,
     SavtAssistError,
 )
+from app.services.vibecode import VibecodeError
 from app.services.voice_answers import (
     has_fault_location,
     has_fault_symptom,
@@ -188,7 +189,7 @@ def _voice_pcm(audio: bytes | bytearray, *, dialogue: bool = False) -> bytes:
 def _speech(settings: Settings, http: httpx.AsyncClient) -> VoiceSpeech:
     try:
         return voice_speech(settings, http)
-    except (AiaiError, VoiceError) as error:
+    except (AiaiError, VoiceError, VibecodeError) as error:
         raise HTTPException(503, str(error)) from None
 
 
@@ -235,7 +236,7 @@ async def _voice_deadline(linkedid: str | None = None) -> AsyncIterator[None]:
     try:
         async with asyncio.timeout(15):
             yield
-    except (AiaiError, VoiceError, SavtAssistError) as error:
+    except (AiaiError, VoiceError, VibecodeError, SavtAssistError) as error:
         log.warning("voice dependency failed linkedid=%r: %s", linkedid, error)
         raise HTTPException(502, str(error)) from None
     except ValidationError:

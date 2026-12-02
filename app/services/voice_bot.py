@@ -9,9 +9,10 @@ from typing import Literal, Protocol
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.config import Settings, get_settings
+from app.config import CloudSpeechProvider, Settings, get_settings
 from app.services.aiai import AiaiAudioError, AiaiError, AiaiSpeech, mono_wav
 from app.services.savtassist import ObjectKind, ObjectLookupRequest, QuestionRequest
+from app.services.vibecode import VibecodeError, VibecodeRecognizer
 
 MAX_QUESTION_BYTES = 256_000
 VOICE_RECORDING_SECONDS = 29
@@ -366,10 +367,24 @@ class VoiceError(Exception):
     pass
 
 
-class VoiceSpeech(Protocol):
+class _VoiceRecognizer(Protocol):
     async def recognize(self, pcm: bytes) -> str: ...
 
+
+class VoiceSpeech(_VoiceRecognizer, Protocol):
     async def synthesize(self, text: str, *, speed: float = 1.0) -> bytes: ...
+
+
+class _SplitVoiceSpeech:
+    def __init__(self, recognizer: _VoiceRecognizer, synthesizer: VoiceSpeech) -> None:
+        self._recognizer = recognizer
+        self._synthesizer = synthesizer
+
+    async def recognize(self, pcm: bytes) -> str:
+        return await self._recognizer.recognize(pcm)
+
+    async def synthesize(self, text: str, *, speed: float = 1.0) -> bytes:
+        return await self._synthesizer.synthesize(text, speed=speed)
 
 
 def question_pcm(audio: bytes | bytearray, max_frames: int = _MAX_QUESTION_FRAMES) -> bytes:
@@ -423,13 +438,27 @@ class SpeechKitVoice:
         return mono_wav(pcm)
 
 
-def voice_speech(settings: Settings, http: httpx.AsyncClient) -> VoiceSpeech:
-    if settings.speech_provider == "aiai":
+def _speech_service(
+    provider: CloudSpeechProvider, settings: Settings, http: httpx.AsyncClient,
+) -> VoiceSpeech:
+    if provider == "aiai":
         return AiaiSpeech(http, settings)
     key = settings.speechkit_api_key.get_secret_value().strip()
     if not key or not key.isascii():
         raise VoiceError("Ключ SpeechKit для голосового бота не настроен")
     return SpeechKitVoice(http, key)
+
+
+def voice_speech(settings: Settings, http: httpx.AsyncClient) -> VoiceSpeech:
+    synthesizer = _speech_service(settings.speech_provider, settings, http)
+    recognition = settings.voice_stt_provider
+    if recognition is None or recognition == settings.speech_provider:
+        return synthesizer
+    recognizer = (
+        VibecodeRecognizer(http, settings)
+        if recognition == "vibecode" else _speech_service(recognition, settings, http)
+    )
+    return _SplitVoiceSpeech(recognizer, synthesizer)
 
 
 async def _synthesize_prompts() -> dict[str, bytes]:
@@ -457,5 +486,5 @@ if __name__ == "__main__":
         directory.mkdir(parents=True, exist_ok=True)
         for name, audio in prompts.items():
             (directory / f"{name}.wav").write_bytes(audio)
-    except (VoiceError, AiaiError) as error:
+    except (VoiceError, AiaiError, VibecodeError) as error:
         raise SystemExit(str(error)) from None

@@ -24,6 +24,29 @@ class Phrase:
     text: str
 
 
+def parse_audio_transcription(data: dict, *, with_phrases: bool) -> tuple[str, list[Phrase]]:
+    text = data["text"].strip()
+    if not with_phrases:
+        return text, []
+
+    segments = data.get("segments")
+    if not isinstance(segments, list):
+        if text:
+            raise ValueError("missing segments")
+        return text, []
+    phrases = []
+    for segment in segments:
+        start = float(segment["start"])
+        if not 0 <= start <= 24 * 60 * 60:
+            raise ValueError("invalid timestamp")
+        phrase = segment["text"].strip()
+        if phrase:
+            phrases.append(Phrase(round(start * 1000), phrase))
+    if text and not phrases:
+        raise ValueError("missing phrases")
+    return text, phrases
+
+
 class RecordingRecognizer(Protocol):
     async def transcribe_recording(
         self, audio: bytes, *, with_phrases: bool = False,

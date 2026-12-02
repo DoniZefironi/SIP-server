@@ -13,6 +13,12 @@ from app.services.aiai import AiaiError, aiai_connection
 from app.services.call_outputs import read_call_output_settings
 from app.services.summary_model import ChatSummary, SummaryError
 from app.services.transcription import Status as TranscriptionStatus
+from app.services.vibecode import (
+    VIBECODE_API_URL,
+    VIBECODE_PROVIDER,
+    VibecodeError,
+    vibecode_headers,
+)
 from app.services.yandexgpt import YandexGpt
 
 log = logging.getLogger(__name__)
@@ -83,14 +89,19 @@ async def summarize_next(client: ChatSummary) -> bool:
 
 
 def _summary_client(settings: Settings, http: httpx.AsyncClient) -> ChatSummary | None:
-    if settings.summary_provider == "aiai":
-        model = settings.aiai_model.strip()
+    if settings.summary_provider in ("aiai", "vibecode"):
+        vibecode = settings.summary_provider == "vibecode"
+        provider = VIBECODE_PROVIDER if vibecode else "AIAI.BY"
+        model = (settings.vibecode_summary_model if vibecode else settings.aiai_model).strip()
         if not model:
-            log.error("Для AIAI.BY нужен TELEPHONY_AIAI_MODEL")
+            log.error("Не задана модель выжимок для %s", provider)
             return None
         try:
-            base_url, headers = aiai_connection(settings)
-        except AiaiError as error:
+            if vibecode:
+                base_url, headers = VIBECODE_API_URL, vibecode_headers(settings)
+            else:
+                base_url, headers = aiai_connection(settings)
+        except (AiaiError, VibecodeError) as error:
             log.error("%s", error)
             return None
         http.headers.update(headers)
@@ -98,7 +109,7 @@ def _summary_client(settings: Settings, http: httpx.AsyncClient) -> ChatSummary 
             http,
             endpoint=f"{base_url}/chat/completions",
             model=model,
-            provider="AIAI.BY",
+            provider=provider,
         )
 
     key = settings.yandexgpt_api_key.get_secret_value().strip()

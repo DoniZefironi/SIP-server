@@ -35,7 +35,8 @@
   Провайдер записей можно выбрать отдельно через `TELEPHONY_TRANSCRIPTION_PROVIDER`.
   Для озвучки используется FFmpeg из образа приложения. При смене голоса пересоздайте
   голосовые подсказки скриптом `scripts/deploy_voice_bot.sh`.
-- Выжимка через YandexGPT или AIAI.BY на основе сохранённой расшифровки. `GET /api/calls/{id}` отдаёт
+- Выжимка через YandexGPT, AIAI.BY или Битрикс24 Вайбкод на основе сохранённой расшифровки.
+  `GET /api/calls/{id}` отдаёт
   её статус, суть обращения, договорённости, следующие действия и однозначно распознанный код
   сделки. Для AIAI.BY задать `TELEPHONY_SUMMARY_PROVIDER=aiai` и `TELEPHONY_AIAI_API_KEY`.
   `TELEPHONY_AIAI_MODEL` по умолчанию равен `gemini-2.5-flash-lite`.
@@ -66,6 +67,69 @@
 
 API слушает только на самой машине. Прокси предоставляет доступ по HTTPS, API проверяет
 учётную запись и роль при каждом обращении к данным панели.
+
+## Битрикс24 Вайбкод
+
+Создайте [API-ключ Вайбкода](https://vibecode.bitrix24.tech/docs/keys-auth) со скоупом
+`vibe:ai`. Для выжимок и распознавания реплик Аси укажите в серверном `.env`:
+
+```dotenv
+TELEPHONY_VIBECODE_API_KEY=ваш_ключ
+TELEPHONY_SUMMARY_PROVIDER=vibecode
+TELEPHONY_VOICE_STT_PROVIDER=vibecode
+TELEPHONY_TRANSCRIPTION_PROVIDER=local
+```
+
+Для выжимок по умолчанию используется `bitrix/bitrixgpt-5.5`, для аудио —
+`bitrix/bitrixgpt-5.6-transcribe`. Модели можно задать отдельно через
+`TELEPHONY_VIBECODE_SUMMARY_MODEL` и `TELEPHONY_VIBECODE_STT_MODEL`. Озвучку
+Аси выбирает `TELEPHONY_SPEECH_PROVIDER` (`aiai` или `speechkit`). Поиск
+по базе знаний и генерация ответов по ней выполняются на стороне SavtAssist.
+
+Если записи тоже нужно отдавать AI Router, установите
+`TELEPHONY_TRANSCRIPTION_PROVIDER=vibecode` и остановите `local-stt`, если он
+запущен. При наличии отдельных WAV распознавание по-прежнему идёт по двум
+дорожкам. Вайбкод учитывает длительность каждого отправленного аудиофайла в
+[квоте распознавания](https://vibecode.bitrix24.tech/docs/ai/audio).
+
+После обновления кода и `.env` пересоберите приложение. Проверьте появление
+выжимки у нового звонка и время распознавания реплик Аси (`stt_ms` в логах).
+
+```bash
+sudo docker compose up -d --build --no-deps app
+sudo docker compose logs --tail=80 app
+```
+
+### Подключение SavtAssist
+
+В SavtAssist используется OpenAI-совместимый клиент, у которого можно задать
+адрес API и модели настройками `AIAI_*`. Чтобы перевести ответы по базе знаний и
+эмбеддинги на Вайбкод, в каталоге `savt-backend` укажите в его собственном `.env`:
+
+```dotenv
+AI_PROVIDER=aiai
+AIAI_BASE_URL=https://vibecode.bitrix24.tech/v1
+AIAI_API_KEY=ключ_вайбкода
+AIAI_MODEL=bitrix/bitrixgpt-5.5
+AIAI_EMBEDDING_MODEL=bitrix/embeddings
+AIAI_STT_MODEL=bitrix/bitrixgpt-5.6-transcribe
+```
+
+Для базы знаний сначала подготовьте индекс. Команда берёт новый `.env` в
+отдельном контейнере и строит индекс `aiai:bitrix/embeddings` размерности 256,
+пока рабочий API использует загруженные при запуске настройки.
+
+```bash
+docker compose run --rm --no-deps -T --entrypoint python api -m app.prepare_aiai_index
+```
+
+После успешной индексации с `failed: 0` пересоздайте `api` и проверьте ответы
+по типовым вопросам. Для отката восстановите предыдущие значения в `.env`
+и пересоздайте `api`, прежний индекс остаётся в базе.
+
+```bash
+docker compose up -d --no-deps --force-recreate api
+```
 
 ## Локальная расшифровка записей
 
