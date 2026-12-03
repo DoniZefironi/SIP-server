@@ -1,10 +1,14 @@
 import asyncio
+import logging
+from time import perf_counter
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 type ObjectKind = Literal["project", "cabinet"]
+
+log = logging.getLogger(__name__)
 
 
 class ObjectLookupRequest(BaseModel):
@@ -78,6 +82,7 @@ class SavtAssist:
         self._secret = secret
 
     async def _post(self, endpoint: str, request: BaseModel, timeout: float) -> httpx.Response:
+        started = perf_counter()
         try:
             async with asyncio.timeout(timeout):
                 response = await self._http.post(
@@ -88,7 +93,17 @@ class SavtAssist:
                     timeout=timeout,
                 )
             response.raise_for_status()
-        except (httpx.HTTPError, TimeoutError):
+        except httpx.HTTPStatusError as error:
+            log.warning(
+                "SavtAssist request failed endpoint=%s http_status=%d duration_ms=%d",
+                endpoint, error.response.status_code, (perf_counter() - started) * 1000,
+            )
+            raise SavtAssistError("SavtAssist не подтвердил запрос") from None
+        except (httpx.RequestError, TimeoutError) as error:
+            log.warning(
+                "SavtAssist request failed endpoint=%s type=%s duration_ms=%d",
+                endpoint, type(error).__name__, (perf_counter() - started) * 1000,
+            )
             raise SavtAssistError("SavtAssist не подтвердил запрос") from None
         return response
 

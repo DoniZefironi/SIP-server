@@ -91,7 +91,7 @@ def test_bot_recordings_are_queued_even_when_a_human_did_not_answer(tmp_path: Pa
         {
             "call_id": 1,
             "audio_kind": "mix",
-            "bitrix_routing_status": "skipped",
+            "bitrix_routing_status": "pending",
         },
         {
             "call_id": 2,

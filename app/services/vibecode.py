@@ -1,4 +1,6 @@
+import logging
 from hashlib import sha256
+from time import perf_counter
 
 import httpx
 
@@ -8,6 +10,7 @@ from app.services.recording_transcript import Phrase, RecordingError, parse_audi
 
 VIBECODE_API_URL = "https://vibecode.bitrix24.tech/v1"
 VIBECODE_PROVIDER = "Битрикс24 Вайбкод"
+log = logging.getLogger(__name__)
 
 
 class VibecodeError(RecordingError):
@@ -50,6 +53,7 @@ class VibecodeRecognizer:
             digest = sha256(f"{self._model}:{output_format}:".encode())
             digest.update(audio)
             headers = {**headers, "Idempotency-Key": f"savt-stt-{digest.hexdigest()}"}
+        started = perf_counter()
         try:
             response = await self._http.post(
                 f"{VIBECODE_API_URL}/audio/transcriptions",
@@ -57,7 +61,12 @@ class VibecodeRecognizer:
                 data={"model": self._model, "response_format": output_format},
                 files={"file": ("call.wav", audio, "audio/wav")},
             )
-        except httpx.RequestError:
+        except httpx.RequestError as error:
+            log.warning(
+                "Vibecode STT request failed mode=%s type=%s duration_ms=%d",
+                "recording" if retryable else "voice",
+                type(error).__name__, (perf_counter() - started) * 1000,
+            )
             raise VibecodeError(
                 "Не удалось получить расшифровку от Битрикс24 Вайбкод", retryable=retryable,
             ) from None

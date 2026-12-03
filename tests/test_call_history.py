@@ -93,11 +93,20 @@ async def test_bot_call_duration_is_returned_in_list_and_detail(
     assert listing.json()["items"][0]["talk_seconds"] == detail.json()["talk_seconds"] == seconds
 
 
-async def test_call_card_shows_bot_stages_and_processing_errors(monkeypatch, admin_session):
+@pytest.mark.parametrize(
+    ("outcome", "skip_reason", "speaker"),
+    [
+        (Outcome.ABANDONED_QUEUE, "bot_only", "Ася / АТС"),
+        (Outcome.BOT_ANSWERED, None, "Ася"),
+    ],
+)
+async def test_call_card_shows_bot_stages_and_processing_errors(
+    monkeypatch, admin_session, outcome, skip_reason, speaker,
+):
     now = datetime(2026, 11, 30, tzinfo=UTC)
     call = Call(
         id=111, linkedid="123.1", direction="incoming", sector_by_default=False,
-        started_at=now, ended_at=now, bot_started_at=now, outcome=Outcome.ABANDONED_QUEUE,
+        started_at=now, ended_at=now, bot_started_at=now, outcome=outcome,
     )
     job = RecordingJob(
         call_id=111, audio_kind="mix", transcription_status="failed",
@@ -127,11 +136,11 @@ async def test_call_card_shows_bot_stages_and_processing_errors(monkeypatch, adm
 
     assert response.status_code == 200
     detail = response.json()
-    assert detail["outcome"] == "abandoned_queue"
+    assert detail["outcome"] == outcome
     assert detail["bot_started_at"] is not None
     assert detail["transcription_error"] == "Запись недоступна"
-    assert detail["bitrix_skip_reason"] == "bot_only"
-    assert detail["transcript"] == "[00:00] Ася / АТС: Здравствуйте.\n[00:04] Клиент: Алло."
+    assert detail["bitrix_skip_reason"] == skip_reason
+    assert detail["transcript"] == f"[00:00] {speaker}: Здравствуйте.\n[00:04] Клиент: Алло."
     assert [event["stage"] for event in detail["bot_events"]] == ["started", "api_error"]
     assert detail["bot_events"][1] == {
         "received_at": "2026-11-30T00:00:00Z", "stage": "api_error",

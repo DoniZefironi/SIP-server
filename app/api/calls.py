@@ -26,7 +26,7 @@ from app.services.call_history import (
 )
 from app.services.journal import Direction, Outcome
 from app.services.phones import crm_phone_variants, normalize_phone
-from app.services.recording_queue import is_bot_only_recording
+from app.services.recording_queue import is_abandoned_after_bot, is_bot_only_recording
 from app.services.recordings import AudioKind, ready_recording, recording_info
 from app.services.savtassist import CallObjectLookup
 from app.services.summary_model import CallSummary
@@ -278,7 +278,9 @@ async def get_call(
         summary=job.summary if job is not None else None,
         bitrix_routing_status=job.bitrix_routing_status if job is not None else None,
         bitrix_skip_reason=(
-            "bot_only" if bot_only and job.bitrix_routing_status == "skipped" else None
+            "bot_only"
+            if bot_only and job.bitrix_routing_status == "skipped" and is_abandoned_after_bot(call)
+            else None
         ),
         bitrix_deliveries=out_deliveries,
     )
