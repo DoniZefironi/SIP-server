@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.config import CloudSpeechProvider, Settings, get_settings
 from app.services.aiai import AiaiAudioError, AiaiError, AiaiSpeech, mono_wav
+from app.services.local_synthesis import SileroError, SileroVoice
 from app.services.savtassist import ObjectKind, ObjectLookupRequest, QuestionRequest
 from app.services.vibecode import VibecodeError, VibecodeRecognizer
 
@@ -371,12 +372,16 @@ class _VoiceRecognizer(Protocol):
     async def recognize(self, pcm: bytes) -> str: ...
 
 
-class VoiceSpeech(_VoiceRecognizer, Protocol):
+class _VoiceSynthesizer(Protocol):
     async def synthesize(self, text: str, *, speed: float = 1.0) -> bytes: ...
 
 
+class VoiceSpeech(_VoiceRecognizer, _VoiceSynthesizer, Protocol):
+    pass
+
+
 class _SplitVoiceSpeech:
-    def __init__(self, recognizer: _VoiceRecognizer, synthesizer: VoiceSpeech) -> None:
+    def __init__(self, recognizer: _VoiceRecognizer, synthesizer: _VoiceSynthesizer) -> None:
         self._recognizer = recognizer
         self._synthesizer = synthesizer
 
@@ -449,21 +454,27 @@ def _speech_service(
     return SpeechKitVoice(http, key)
 
 
+def voice_synthesizer(settings: Settings, http: httpx.AsyncClient) -> _VoiceSynthesizer:
+    provider = settings.voice_tts_provider or settings.speech_provider
+    if provider == "silero":
+        return SileroVoice(settings.silero_model_path, settings.silero_voice)
+    return _speech_service(provider, settings, http)
+
+
 def voice_speech(settings: Settings, http: httpx.AsyncClient) -> VoiceSpeech:
-    synthesizer = _speech_service(settings.speech_provider, settings, http)
-    recognition = settings.voice_stt_provider
-    if recognition is None or recognition == settings.speech_provider:
-        return synthesizer
+    recognition = settings.voice_stt_provider or settings.speech_provider
+    if recognition == (settings.voice_tts_provider or settings.speech_provider):
+        return _speech_service(recognition, settings, http)
     recognizer = (
         VibecodeRecognizer(http, settings)
         if recognition == "vibecode" else _speech_service(recognition, settings, http)
     )
-    return _SplitVoiceSpeech(recognizer, synthesizer)
+    return _SplitVoiceSpeech(recognizer, voice_synthesizer(settings, http))
 
 
 async def _synthesize_prompts() -> dict[str, bytes]:
     async with httpx.AsyncClient(timeout=8) as http:
-        speech = voice_speech(get_settings(), http)
+        speech = voice_synthesizer(get_settings(), http)
         prompts = {}
         for name, text in _PROMPTS.items():
             speed = 1.55 if name == "bot_wait" else 1.0
@@ -472,7 +483,7 @@ async def _synthesize_prompts() -> dict[str, bytes]:
                     prompts[name] = await speech.synthesize(text, speed=speed)
                 except AiaiAudioError:
                     prompts[name] = await speech.synthesize(text, speed=speed)
-            except (VoiceError, AiaiError) as error:
+            except (VoiceError, AiaiError, SileroError) as error:
                 raise VoiceError(f"{name}: {error}") from None
         return prompts
 

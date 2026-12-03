@@ -22,6 +22,7 @@ from app.services.bitrix_contacts import ContactRouting, run_contact_import
 from app.services.bitrix_delivery import run_bitrix_delivery
 from app.services.department_directory import DepartmentDirectory
 from app.services.department_routes import DepartmentRoutes
+from app.services.local_synthesis import SileroVoice
 from app.services.maintenance import run_maintenance
 from app.services.recording_queue import run_recording_queue
 from app.services.summarization import run_summarization
@@ -103,6 +104,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.voice_http = httpx.AsyncClient(
         timeout=5, limits=httpx.Limits(keepalive_expiry=60)
     )
+    silero_task = None
+    if settings.voice_tts_provider == "silero":
+        voice = SileroVoice(settings.silero_model_path, settings.silero_voice)
+        silero_task = asyncio.create_task(voice.warm_up(), name="silero-tts")
     try:
         yield
     finally:
@@ -113,6 +118,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             maintenance_task,
             recording_task,
             transcription_task,
+            silero_task,
             summary_task,
             bitrix_task,
         ):

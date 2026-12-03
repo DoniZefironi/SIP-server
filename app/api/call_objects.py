@@ -21,6 +21,7 @@ from app.config import Settings, get_settings
 from app.db.models import Call
 from app.db.session import get_session
 from app.services.aiai import AiaiError
+from app.services.local_synthesis import SileroError
 from app.services.savtassist import (
     CallObjectLookup,
     ObjectLookupRequest,
@@ -236,7 +237,7 @@ async def _voice_deadline(linkedid: str | None = None) -> AsyncIterator[None]:
     try:
         async with asyncio.timeout(15):
             yield
-    except (AiaiError, VoiceError, VibecodeError, SavtAssistError) as error:
+    except (AiaiError, VoiceError, VibecodeError, SavtAssistError, SileroError) as error:
         log.warning("voice dependency failed linkedid=%r: %s", linkedid, error)
         raise HTTPException(502, str(error)) from None
     except ValidationError:

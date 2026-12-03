@@ -19,7 +19,10 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      args:
+        VOICE_TTS_PROVIDER: ${TELEPHONY_VOICE_TTS_PROVIDER:-}
     restart: unless-stopped
     env_file: .env
     # Сеть хоста: Asterisk стоит на самой машине и отдаёт AMI только на 127.0.0.1.

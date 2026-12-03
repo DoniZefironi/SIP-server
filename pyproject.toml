@@ -20,6 +20,12 @@ local-stt = [
     "faster-whisper>=1.2,<2",
     "av<19", # faster-whisper 1.2.1 передаёт параметр, удалённый в PyAV 19.
 ]
+local-tts = [
+    "torch>=2.15,<2.16",
+    "silero-stress==1.5",
+    "num2words>=0.5.14,<0.6",
+    "numpy>=2,<3",
+]
 
 [dependency-groups]
 dev = [
@@ -30,6 +36,14 @@ dev = [
 
 [tool.uv]
 package = false
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

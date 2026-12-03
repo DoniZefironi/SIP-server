@@ -83,7 +83,7 @@ TELEPHONY_TRANSCRIPTION_PROVIDER=local
 Для выжимок по умолчанию используется `bitrix/bitrixgpt-5.5`, для аудио —
 `bitrix/bitrixgpt-5.6-transcribe`. Модели можно задать отдельно через
 `TELEPHONY_VIBECODE_SUMMARY_MODEL` и `TELEPHONY_VIBECODE_STT_MODEL`. Озвучку
-Аси выбирает `TELEPHONY_SPEECH_PROVIDER` (`aiai` или `speechkit`). Поиск
+Аси можно задать отдельно через `TELEPHONY_VOICE_TTS_PROVIDER`. Поиск
 по базе знаний и генерация ответов по ней выполняются на стороне SavtAssist.
 
 Если записи тоже нужно отдавать AI Router, установите
@@ -99,6 +99,38 @@ TELEPHONY_TRANSCRIPTION_PROVIDER=local
 sudo docker compose up -d --build --no-deps app
 sudo docker compose logs --tail=80 app
 ```
+
+### Локальная озвучка Аси
+
+Silero озвучивает динамические реплики в телефонном WAV 8 кГц, моно, 16 бит.
+Модель работает на CPU и загружается при старте приложения. Цифры в номерах шкафов
+разворачиваются в слова, ударения расставляются автоматически. Аудио синтезируется
+на ВМ без платного API.
+
+Чтобы оставить распознавание реплик Аси в Вайбкоде и переключить только синтез,
+задайте в серверном `.env`:
+
+```dotenv
+TELEPHONY_VOICE_STT_PROVIDER=vibecode
+TELEPHONY_VOICE_TTS_PROVIDER=silero
+# TELEPHONY_SILERO_VOICE=ru_zhadyra
+```
+
+Для Вайбкода нужен `TELEPHONY_VIBECODE_API_KEY`. При сборке в образ попадут
+CPU-зависимости и проверенная по SHA-256 модель. Для уже установленной Аси
+достаточно пересобрать `app`. Dialplan и готовые WAV-подсказки в Asterisk
+обновлять для этой настройки не нужно. Пробу можно сделать при выключенной Асе:
+
+```bash
+sudo docker compose up -d --build --no-deps app
+sudo docker compose logs --tail=80 app | grep -F 'Silero'
+sudo docker compose exec -T app python -m app.services.local_synthesis sample /tmp/asya-silero.wav
+sudo docker compose cp app:/tmp/asya-silero.wav /tmp/asya-silero.wav
+```
+
+`TELEPHONY_TRANSCRIPTION_PROVIDER` продолжает управлять расшифровкой записей.
+Чтобы вернуться к прежней озвучке, удалите `TELEPHONY_VOICE_TTS_PROVIDER` и пересоберите
+`app`. Тогда провайдер озвучки снова определяется настройкой `TELEPHONY_SPEECH_PROVIDER`.
 
 ### Подключение SavtAssist
 
@@ -146,7 +178,8 @@ TELEPHONY_TRANSCRIPTION_PROVIDER=local
 ```
 
 Выжимки формируются для всей очереди готовых расшифровок, если включены в настройках панели
-и выбран провайдер выжимок. Бот на линии использует `TELEPHONY_SPEECH_PROVIDER` и диалплан Asterisk.
+и выбран провайдер выжимок. Реплики Аси обрабатываются по настройкам
+`TELEPHONY_VOICE_STT_PROVIDER` и `TELEPHONY_VOICE_TTS_PROVIDER`.
 
 ```bash
 sudo docker compose build app local-stt

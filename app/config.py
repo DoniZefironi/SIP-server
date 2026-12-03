@@ -6,7 +6,10 @@ from pydantic import AliasChoices, Field, PositiveInt, SecretStr, field_validato
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
+from app.services.local_synthesis import DEFAULT_VOICE, MODEL_PATH
+
 type CloudSpeechProvider = Literal["speechkit", "aiai"]
+type VoiceTTSProvider = Literal["speechkit", "aiai", "silero"]
 type TranscriptionProvider = Literal["off", "speechkit", "aiai", "local", "vibecode"]
 
 
@@ -38,7 +41,10 @@ class Settings(BaseSettings):
     maintenance_interval: float = 3600.0
     recording_queue_enabled: bool = True
     speech_provider: CloudSpeechProvider = "speechkit"
+    voice_tts_provider: VoiceTTSProvider | None = None
     voice_stt_provider: Literal["speechkit", "aiai", "vibecode"] | None = None
+    silero_model_path: Path = MODEL_PATH
+    silero_voice: str = DEFAULT_VOICE
     speechkit_enabled: bool = False
     speechkit_api_key: SecretStr = SecretStr("")
     transcription_provider: TranscriptionProvider | None = None

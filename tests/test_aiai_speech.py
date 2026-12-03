@@ -84,7 +84,9 @@ async def test_prompt_generation_retries_only_invalid_audio(monkeypatch, recover
         return httpx.Response(first_status, json={"error": "no audio"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        monkeypatch.setattr(voice_bot, "voice_speech", lambda *args: AiaiSpeech(http, _settings()))
+        monkeypatch.setattr(
+            voice_bot, "voice_synthesizer", lambda *args: AiaiSpeech(http, _settings())
+        )
         monkeypatch.setattr(voice_bot, "_PROMPTS", {"bot_question": "Здравствуйте"})
         if recover:
             assert await voice_bot._synthesize_prompts() == {"bot_question": audio}

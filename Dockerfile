@@ -14,7 +14,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 
 # Зависимости отдельным слоем: при правке кода они не переустанавливаются.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev
+ARG VOICE_TTS_PROVIDER
+RUN if [ "$VOICE_TTS_PROVIDER" = silero ]; then \
+      uv sync --frozen --no-dev --extra local-tts; \
+    else \
+      uv sync --frozen --no-dev; \
+    fi
+
+COPY app/services/local_synthesis.py /tmp/local_synthesis.py
+RUN if [ "$VOICE_TTS_PROVIDER" = silero ]; then \
+      python /tmp/local_synthesis.py download; \
+    fi
 
 COPY alembic.ini ./
 COPY alembic ./alembic
