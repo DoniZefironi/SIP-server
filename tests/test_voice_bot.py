@@ -645,7 +645,12 @@ def test_agi_plays_short_replies_and_keeps_the_dialogue_context(monkeypatch, tmp
     assert before_thanks["history"] == after_thanks["history"] == [exchange]
 
 
-async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch):
+@pytest.mark.parametrize("question", [
+    "Где схема этого шкафа?",
+    "Расскажи про безопасность",
+    "Расскажи про автоматический режим АСУ",
+])
+async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch, question):
     original = "Не работает шкаф 25_125_2"
     spoken = iter((original, "Да"))
     real_client = httpx.AsyncClient
@@ -708,11 +713,11 @@ async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch
         answer = await api.post(
             "/internal/telephony/voice-answer",
             headers={"X-Telephony-Secret": "test-secret"},
-            json={"question": "Где схема этого шкафа?", "linkedid": "test-call"},
+            json={"question": question, "linkedid": "test-call"},
         )
         assert answer.status_code == 200, answer.text
         assert answer.json()["status"] == "answered"
     assert len(searches) == 1
     assert "Подтверждённый номер шкафа 25_125_2" in searches[0]
-    assert "Где схема этого шкафа?" in searches[0]
+    assert question in searches[0]
     assert "555" not in searches[0]
