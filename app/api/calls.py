@@ -2,7 +2,7 @@ import asyncio
 import re
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
@@ -13,6 +13,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.api.auth import manager
+from app.api.settings import Station
 from app.config import get_settings
 from app.db.models import BitrixContact, BitrixDelivery, Call, CallEvent, RecordingJob
 from app.db.session import get_session
@@ -26,7 +28,11 @@ from app.services.call_history import (
 )
 from app.services.journal import Direction, Outcome
 from app.services.phones import crm_phone_variants, normalize_phone
-from app.services.recording_queue import is_abandoned_after_bot, is_bot_only_recording
+from app.services.recording_queue import (
+    FULL_AFTERHOURS_RECORDING,
+    is_abandoned_after_bot,
+    is_bot_only_recording,
+)
 from app.services.recordings import AudioKind, ready_recording, recording_info
 from app.services.savtassist import CallObjectLookup
 from app.services.summary_model import CallSummary
@@ -91,6 +97,9 @@ class CallDetail(CallOut):
     transcription_status: str | None
     transcription_error: str | None
     transcript: str | None
+    full_transcript: str | None = None
+    full_transcription_status: str | None = None
+    full_transcription_error: str | None = None
     summary_status: str | None
     summary_error: str | None
     summary: CallSummary | None
@@ -120,6 +129,11 @@ class ClientContact(BaseModel):
 
 class ClientContacts(BaseModel):
     items: list[ClientContact]
+
+
+class CallerBlacklist(BaseModel):
+    number: str | None
+    blocked_keys: list[str]
 
 
 class NotFoundOut(BaseModel):
@@ -237,8 +251,12 @@ async def get_call(
             )
         ).all()
     bot_events = await _bot_events(call, session) if call.bot_started_at is not None else []
-    voicemail_left = job is not None and job.audio_kind == "message"
+    voicemail_left = job is not None and job.audio_kind in ("message", "fullmsg")
     transcript = job.transcript if job is not None else None
+    has_full_variant = job is not None and job.audio_kind == "fullmsg"
+    short_ready = has_full_variant and transcript is not None
+    status = job.transcription_status if job is not None else None
+    error = job.last_error if job is not None else None
     bot_only = job is not None and job.audio_kind == "mix" and is_bot_only_recording(call)
     if transcript and bot_only and call.answered_at is None:
         speaker = "Ася" if call.outcome == Outcome.BOT_ANSWERED else "Ася / АТС"
@@ -270,9 +288,15 @@ async def get_call(
         bitrix_deal_url=bitrix.card_url("deal", deal_id) if bitrix and deal_id else None,
         bot_started_at=call.bot_started_at,
         bot_events=bot_events,
-        transcription_status=job.transcription_status if job is not None else None,
-        transcription_error=job.last_error if job is not None else None,
+        transcription_status="completed" if short_ready else status,
+        transcription_error=None if short_ready else error,
         transcript=transcript,
+        full_transcript=job.full_transcript if has_full_variant else None,
+        full_transcription_status=(
+            ("completed" if job.full_transcript is not None else status)
+            if has_full_variant else None
+        ),
+        full_transcription_error=error if short_ready else None,
         summary_status=job.summary_status if job is not None else None,
         summary_error=job.summary_error if job is not None else None,
         summary=job.summary if job is not None else None,
@@ -346,6 +370,55 @@ async def _bot_events(call: Call, session: AsyncSession) -> list[BotEventOut]:
                 http_status=int(status) if re.fullmatch(r"[1-5][0-9]{2}", status) else None,
             ))
     return events
+
+
+@router.post(
+    "/calls/{call_id}/retranscribe-voicemail", status_code=204, dependencies=[Depends(manager)],
+)
+async def retranscribe_voicemail(
+    call_id: int, session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    async with session.begin():
+        row = (await session.execute(
+            select(Call, FULL_AFTERHOURS_RECORDING).where(Call.id == call_id)
+        )).one_or_none()
+        if row is None:
+            raise HTTPException(404, "Звонок не найден")
+        call, has_full = row
+        job = await session.get(RecordingJob, call_id, with_for_update=True)
+        if job is not None and job.audio_kind == "fullmsg":
+            return
+        if (
+            not has_full or job is None or job.audio_kind != "message"
+            or not await run_in_threadpool(
+                ready_recording, call, "mix", get_settings().recordings_dir,
+            )
+        ):
+            raise HTTPException(409, "Полная запись голосового сообщения недоступна")
+        if job.transcription_status in ("submitting", "processing"):
+            raise HTTPException(409, "Запись уже расшифровывается")
+        job.audio_kind = "fullmsg"
+        job.transcription_status = "pending"
+        job.next_attempt_at = datetime.now(UTC)
+        job.retry_count = 0
+        job.last_error = None
+        job.operation_id = None
+
+
+@router.get("/calls/{call_id}/blacklist", dependencies=[Depends(manager)])
+async def get_caller_blacklist(
+    call_id: int, station: Station, session: Annotated[AsyncSession, Depends(get_session)],
+) -> CallerBlacklist:
+    call = await session.get(Call, call_id)
+    if call is None:
+        raise HTTPException(404, "Звонок не найден")
+    number = normalize_phone(call.caller or call.caller_raw)
+    if number is None:
+        return CallerBlacklist(number=None, blocked_keys=[])
+    raw = call.caller_raw if normalize_phone(call.caller_raw) == number else None
+    variants = {re.sub(r"[^0-9]", "", value) for value in crm_phone_variants(number, raw)}
+    keys = [key for key in await station.blocked_numbers() if key in variants]
+    return CallerBlacklist(number=number, blocked_keys=keys)
 
 
 @router.get("/calls/{call_id}/contacts")

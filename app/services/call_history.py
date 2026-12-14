@@ -30,7 +30,7 @@ TAB_CONDITIONS = {
 # Задание создаётся после проверки записанного WAV и остаётся после удаления файла.
 VOICEMAIL_LEFT = (
     select(RecordingJob.call_id)
-    .where(RecordingJob.call_id == Call.id, RecordingJob.audio_kind == "message")
+    .where(RecordingJob.call_id == Call.id, RecordingJob.audio_kind.in_(("message", "fullmsg")))
     .exists()
 )
 

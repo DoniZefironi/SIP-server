@@ -4,11 +4,16 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 
-from app.db.models import Call
+from app.db.models import Call, RecordingJob
 from app.services.journal import Outcome
 from app.services.recording_queue import _ready_jobs
 from app.services.recordings import ready_recording
-from app.services.transcription import _wav_content
+from app.services.transcription import (
+    Status,
+    _wav_content,
+    complete_transcription,
+    transcription_audio_kind,
+)
 
 
 def write_wav(path: Path, frames: bytes) -> None:
@@ -65,6 +70,36 @@ def test_transcription_uses_aligned_channels_and_falls_back_to_mix(tmp_path: Pat
     with wave.open(BytesIO(b64decode(content)), "rb") as stereo:
         assert (stereo.getnchannels(), stereo.getframerate()) == (2, 8000)
         assert stereo.readframes(2) == b"\x01\x02\x05\x06\x03\x04\x00\x00"
+
+
+def test_full_voicemail_is_selected_only_for_confirmed_recording(tmp_path: Path) -> None:
+    full = tmp_path / "call.wav"
+    message = tmp_path / "message.wav"
+    write_wav(full, b"\x01\x02" * 20)
+    write_wav(message, b"\x03\x04" * 5)
+    call = Call(
+        id=1, outcome=Outcome.MESSAGE_AFTERHOURS, ended_at=datetime.now(UTC),
+        recording=str(full.with_suffix("")), message_file=str(message),
+    )
+    assert _ready_jobs([call], tmp_path)[0]["audio_kind"] == "message"
+    job = _ready_jobs([call], tmp_path, frozenset({1}))[0]
+    assert job["audio_kind"] == "fullmsg"
+    audio, _ = _wav_content(call, "fullmsg", tmp_path)
+    assert b64decode(audio) == full.read_bytes()
+
+
+def test_voicemail_transcribes_message_before_full_recording() -> None:
+    job = RecordingJob(call_id=1, audio_kind="fullmsg", transcription_status=Status.PENDING)
+    assert transcription_audio_kind(job) == "message"
+
+    complete_transcription(job, "Прошу перезвонить.")
+    assert job.transcription_status == Status.PENDING
+    assert transcription_audio_kind(job) == "fullmsg"
+
+    complete_transcription(job, "Здравствуйте. Прошу перезвонить.")
+    assert job.transcription_status == Status.COMPLETED
+    assert job.transcript == "Прошу перезвонить."
+    assert job.full_transcript == "Здравствуйте. Прошу перезвонить."
 
 
 def test_bot_recordings_are_queued_even_when_a_human_did_not_answer(tmp_path: Path) -> None:

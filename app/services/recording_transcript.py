@@ -54,7 +54,7 @@ class RecordingRecognizer(Protocol):
 
 
 def recording_paths(call: Call, kind: str, root: Path) -> list[Path]:
-    if kind == "mix":
+    if kind in ("mix", "fullmsg"):
         caller = ready_recording(call, "client", root)
         staff = ready_recording(call, "staff", root)
         if caller is not None and staff is not None:

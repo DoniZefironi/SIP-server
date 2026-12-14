@@ -22,6 +22,8 @@ from app.services.transcription import (
     _fail_or_retry,
     _next_job,
     _staff_label,
+    complete_transcription,
+    transcription_audio_kind,
 )
 
 if TYPE_CHECKING:
@@ -126,7 +128,7 @@ async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> boo
             paths = await asyncio.to_thread(
                 recording_paths,
                 call,
-                job.audio_kind,
+                transcription_audio_kind(job),
                 settings.recordings_dir,
             )
             transcript = await recognize_tracks(
@@ -140,10 +142,7 @@ async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> boo
             return True
 
         job.dialogue_channels = len(paths) == 2
-        job.transcript = transcript
-        job.transcription_status = Status.COMPLETED
-        job.retry_count = 0
-        job.last_error = None
+        complete_transcription(job, transcript)
         log.info("Локально распознан звонок %s за %.1f с", job.call_id, perf_counter() - started)
         return True
 

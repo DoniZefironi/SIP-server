@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from app.ami.astdb import AstDB
-from app.db.models import CallOutputSettings
+from app.db.models import Call, CallOutputSettings
 from app.db.session import get_session
 from app.main import app
 from app.services.telephony_settings import StationSettings
@@ -134,6 +134,24 @@ async def test_blacklist_manages_normalized_numbers_and_existing_keys(station: S
         assert (await api.get(url)).json() == {"numbers": []}
         station.connected = False
         assert (await api.get(url)).status_code == 503
+
+
+@pytest.mark.usefixtures("admin_session")
+async def test_history_modal_reads_block_for_its_caller(station, monkeypatch) -> None:
+    async def session():
+        yield AsyncMock(get=AsyncMock(return_value=Call(
+            caller="+375291234567", caller_raw="80291234567",
+        )))
+
+    station.values["savt-blacklist", "80291234567"] = "1"
+    station.values["savt-blacklist", "375291112233"] = "1"
+    monkeypatch.setitem(app.dependency_overrides, get_session, session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as api:
+        response = await api.get("/api/calls/135/blacklist")
+    assert response.status_code == 200
+    assert response.json() == {"number": "+375291234567", "blocked_keys": ["80291234567"]}
 
 
 @pytest.mark.usefixtures("admin_session")

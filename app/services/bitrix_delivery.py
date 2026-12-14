@@ -17,7 +17,7 @@ from app.services.call_outputs import BitrixContent, read_call_output_settings
 from app.services.phones import crm_phone_variants
 from app.services.summarization import SummaryStatus
 from app.services.summary_model import CallSummary, find_deal_code
-from app.services.transcription import Status as TranscriptionStatus
+from app.services.transcription import PRIMARY_TRANSCRIPT_READY
 
 log = logging.getLogger(__name__)
 _RETRY_DELAY = timedelta(seconds=20)
@@ -138,7 +138,7 @@ async def route_next(client: Bitrix, settings: Settings) -> bool:
             return False
         send_transcript = outputs.bitrix_content == BitrixContent.TRANSCRIPT
         ready = (
-            RecordingJob.transcription_status == TranscriptionStatus.COMPLETED
+            PRIMARY_TRANSCRIPT_READY
             if send_transcript else RecordingJob.summary_status == SummaryStatus.COMPLETED
         )
         row = (

@@ -43,7 +43,7 @@ class Status(StrEnum):
 
 
 def _wav_content(call: Call, kind: str, root: Path) -> tuple[str, bool]:
-    if kind == "mix":
+    if kind in ("mix", "fullmsg"):
         left = ready_recording(call, "client", root)
         right = ready_recording(call, "staff", root)
         if left is not None and right is not None:
@@ -130,8 +130,34 @@ async def _poll(job: RecordingJob, call: Call, client: SpeechKit) -> None:
     if transcript is None:
         job.next_attempt_at = datetime.now(UTC) + _POLL_DELAY
         return
-    job.transcript = transcript
-    job.transcription_status = Status.COMPLETED
+    complete_transcription(job, transcript)
+
+
+def transcription_audio_kind(job: RecordingJob) -> str:
+    if job.audio_kind == "fullmsg" and job.transcript is None:
+        return "message"
+    return job.audio_kind
+
+
+def complete_transcription(job: RecordingJob, transcript: str) -> None:
+    if job.audio_kind == "fullmsg" and job.transcript is not None:
+        job.full_transcript = transcript
+    else:
+        job.transcript = transcript
+    job.operation_id = None
+    job.last_error = None
+    job.retry_count = 0
+    if job.audio_kind == "fullmsg" and job.full_transcript is None:
+        job.transcription_status = Status.PENDING
+        job.next_attempt_at = datetime.now(UTC)
+    else:
+        job.transcription_status = Status.COMPLETED
+
+
+PRIMARY_TRANSCRIPT_READY = (
+    (RecordingJob.transcription_status == Status.COMPLETED)
+    | ((RecordingJob.audio_kind == "fullmsg") & RecordingJob.transcript.is_not(None))
+)
 
 
 def _staff_label(call: Call) -> str:
@@ -139,6 +165,8 @@ def _staff_label(call: Call) -> str:
         return "Ася"
     if call.bot_started_at is not None and call.answered_at is None:
         return "Ася / АТС"
+    if call.answered_at is None and call.message_reason == "afterhours":
+        return "АТС"
     return "Сотрудник"
 
 
@@ -181,7 +209,7 @@ async def transcribe_next(settings: Settings, client: SpeechKit) -> bool:
             return True
         try:
             content, dialogue_channels = await asyncio.to_thread(
-                _wav_content, call, job.audio_kind, settings.recordings_dir
+                _wav_content, call, transcription_audio_kind(job), settings.recordings_dir
             )
         except SpeechKitError as error:
             _fail_or_retry(job, error)
@@ -211,7 +239,7 @@ async def _transcribe_cloud_next(settings: Settings, client: RecordingRecognizer
             return True
         try:
             paths = await asyncio.to_thread(
-                recording_paths, call, job.audio_kind, settings.recordings_dir,
+                recording_paths, call, transcription_audio_kind(job), settings.recordings_dir,
             )
         except RecordingError as error:
             _fail_or_retry(job, error)
@@ -240,10 +268,7 @@ async def _transcribe_cloud_next(settings: Settings, client: RecordingRecognizer
         job = await session.get(RecordingJob, call_id, with_for_update=True)
         if job is not None and job.transcription_status == Status.SUBMITTING:
             if error is None:
-                job.transcript = transcript
-                job.transcription_status = Status.COMPLETED
-                job.last_error = None
-                job.retry_count = 0
+                complete_transcription(job, transcript)
             else:
                 _fail_or_retry(job, error)
     return True

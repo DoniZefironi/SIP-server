@@ -8,7 +8,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import Settings
-from app.db.models import Call, RecordingJob
+from app.db.models import Call, CallEvent, RecordingJob
 from app.db.session import SessionLocal
 from app.services.journal import OUTCOME_BY_MESSAGE_REASON, Outcome
 from app.services.recordings import AudioKind, ready_recording
@@ -17,8 +17,18 @@ log = logging.getLogger(__name__)
 
 _SCAN_INTERVAL = 15.0
 _BATCH_SIZE = 100
+_WAV_FINALIZE_GRACE = timedelta(seconds=30)
 _CONVERSATION_OUTCOMES = (Outcome.ANSWERED, Outcome.BOT_ANSWERED)
 _BOT_MISSED_OUTCOMES = (Outcome.ABANDONED_MENU, Outcome.ABANDONED_QUEUE)
+FULL_AFTERHOURS_RECORDING = (
+    select(CallEvent.id).where(
+        CallEvent.linkedid == Call.linkedid,
+        CallEvent.event == "UserEvent",
+        CallEvent.payload["UserEvent"].as_string() == "SavtRecording",
+        CallEvent.payload["Source"].as_string() == "afterhours",
+        CallEvent.payload["File"].as_string() == Call.recording,
+    ).exists()
+)
 
 
 def is_abandoned_after_bot(call: Call) -> bool:
@@ -29,17 +39,36 @@ def is_bot_only_recording(call: Call) -> bool:
     return call.outcome == Outcome.BOT_ANSWERED or is_abandoned_after_bot(call)
 
 
-def _ready_jobs(calls: Sequence[Call], root: Path) -> list[dict[str, int | str]]:
+def _ready_jobs(
+    calls: Sequence[Call], root: Path, full_afterhours_ids: frozenset[int] = frozenset(),
+) -> list[dict[str, int | str]]:
     jobs = []
     for call in calls:
         abandoned_after_bot = is_abandoned_after_bot(call)
-        conversation = call.outcome in _CONVERSATION_OUTCOMES or abandoned_after_bot
+        afterhours_abandoned = (
+            call.id in full_afterhours_ids and call.outcome in _BOT_MISSED_OUTCOMES
+        )
+        conversation = (
+            call.outcome in _CONVERSATION_OUTCOMES or abandoned_after_bot or afterhours_abandoned
+        )
         kind: AudioKind = "mix" if conversation else "message"
-        if ready_recording(call, kind, root) is not None:
+        ready = ready_recording(call, kind, root) is not None
+        job_kind = kind
+        skip_delivery = abandoned_after_bot or afterhours_abandoned
+        if kind == "message" and call.id in full_afterhours_ids:
+            has_full = ready_recording(call, "mix", root) is not None
+            if not (has_full and ready) and call.ended_at is not None:
+                if datetime.now(UTC) - call.ended_at < _WAV_FINALIZE_GRACE:
+                    continue
+            if has_full:
+                job_kind = "fullmsg" if ready else "mix"
+                skip_delivery = not ready
+                ready = True
+        if ready:
             jobs.append({
                 "call_id": call.id,
-                "audio_kind": kind,
-                "bitrix_routing_status": "skipped" if abandoned_after_bot else "pending",
+                "audio_kind": job_kind,
+                "bitrix_routing_status": "skipped" if skip_delivery else "pending",
             })
     return jobs
 
@@ -51,7 +80,7 @@ async def enqueue_ready_recordings(settings: Settings) -> int:
     queued = 0
     while True:
         statement = (
-            select(Call)
+            select(Call, FULL_AFTERHOURS_RECORDING)
             .where(
                 Call.id > after_id,
                 Call.ended_at >= oldest,
@@ -61,7 +90,7 @@ async def enqueue_ready_recordings(settings: Settings) -> int:
                         or_(
                             Call.outcome.in_(_CONVERSATION_OUTCOMES),
                             and_(
-                                Call.bot_started_at.is_not(None),
+                                or_(Call.bot_started_at.is_not(None), FULL_AFTERHOURS_RECORDING),
                                 Call.outcome.in_(_BOT_MISSED_OUTCOMES),
                             ),
                         ),
@@ -77,12 +106,14 @@ async def enqueue_ready_recordings(settings: Settings) -> int:
             .limit(_BATCH_SIZE)
         )
         async with SessionLocal() as session:
-            calls = (await session.scalars(statement)).all()
+            rows = (await session.execute(statement)).all()
+        calls = [call for call, _ in rows]
         if not calls:
             return queued
 
         after_id = calls[-1].id
-        jobs = await asyncio.to_thread(_ready_jobs, calls, settings.recordings_dir)
+        full_ids = frozenset(call.id for call, full in rows if full)
+        jobs = await asyncio.to_thread(_ready_jobs, calls, settings.recordings_dir, full_ids)
         if jobs:
             async with SessionLocal.begin() as session:
                 result = await session.scalars(

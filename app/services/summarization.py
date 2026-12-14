@@ -12,7 +12,7 @@ from app.db.session import SessionLocal
 from app.services.aiai import AiaiError, aiai_connection
 from app.services.call_outputs import read_call_output_settings
 from app.services.summary_model import ChatSummary, SummaryError
-from app.services.transcription import Status as TranscriptionStatus
+from app.services.transcription import PRIMARY_TRANSCRIPT_READY
 from app.services.vibecode import (
     VIBECODE_API_URL,
     VIBECODE_PROVIDER,
@@ -54,7 +54,7 @@ async def summarize_next(client: ChatSummary) -> bool:
         job = await session.scalar(
             select(RecordingJob)
             .where(
-                RecordingJob.transcription_status == TranscriptionStatus.COMPLETED,
+                PRIMARY_TRANSCRIPT_READY,
                 RecordingJob.summary_status == SummaryStatus.PENDING,
                 RecordingJob.summary_next_attempt_at <= datetime.now(UTC),
             )

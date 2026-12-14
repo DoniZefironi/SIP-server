@@ -110,10 +110,14 @@ async def test_after_hours_playback_keeps_two_independent_variants(
         outcome=Outcome.MESSAGE_AFTERHOURS if has_message else Outcome.ABANDONED_MENU,
         recording=str(full.with_suffix("")), message_file=str(message),
     )
+    job = RecordingJob(
+        call_id=1, audio_kind="fullmsg", transcription_status="completed",
+        transcript="Перезвоните.", full_transcript="Приветствие. Перезвоните.",
+    ) if has_full and has_message else None
 
     async def db_session():
         yield AsyncMock(
-            get=AsyncMock(side_effect=lambda model, _: call if model is Call else None),
+            get=AsyncMock(side_effect=lambda model, _: call if model is Call else job),
             scalars=AsyncMock(return_value=Mock(all=lambda: [])),
         )
 
@@ -125,6 +129,10 @@ async def test_after_hours_playback_keeps_two_independent_variants(
         detail = (await api.get("/api/calls/1")).json()
         assert detail["has_recording"] is has_full
         assert detail["has_message"] is has_message
+        if job is not None:
+            assert detail["transcript"] == job.transcript
+            assert detail["full_transcript"] == job.full_transcript
+            assert detail["full_transcription_status"] == "completed"
         for kind, path, available in (("mix", full, has_full), ("message", message, has_message)):
             audio = await api.get(f"/api/calls/1/audio/{kind}")
             assert audio.status_code == (200 if available else 404)
