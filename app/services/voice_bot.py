@@ -126,7 +126,10 @@ _NO_REFERENCE = {
     "не знаю", "я не знаю номера", "я не знаю номер", "у меня нет номера", "без номера",
     "пропустить", "нет", "неверно", "нет неверно", "не тот номер",
 }
-_CONFIRMED = {"да", "верно", "да верно", "да правильно", "правильно", "все верно", "да все верно"}
+_CONFIRMED = {
+    "да", "ага", "угу",
+    "верно", "да верно", "да правильно", "правильно", "все верно", "да все верно",
+}
 _UNKNOWN_FAULT_DETAIL = {
     "не знаю", "я не знаю", "не помню", "я не помню", "не могу сказать", "не вижу",
     "нет", "не знаю где", "не знаю где именно", "не знаю что именно",
@@ -139,7 +142,7 @@ _OBJECT_TOPIC = re.compile(
     r"|асу|шу|(?:автоматическ|ручн)\w*\s+режим\w*)\b"
 )
 _SEPARATORS = {
-    "_": "_", "подчеркивание": "_", "нижнее подчеркивание": "_",
+    "_": "_", ".": "_", "точка": "_", "подчеркивание": "_", "нижнее подчеркивание": "_",
     "-": "-", "дефис": "-", "тире": "-", "/": "/", "дробь": "/",
 }
 _NUMBER_WORDS = {
@@ -154,7 +157,7 @@ _NUMBER_WORDS = {
 }
 _NUMBER_TOKEN = r"(?:[0-9]+|" + "|".join(_NUMBER_WORDS) + r")(?![^\W_])"
 _SPOKEN_SEPARATORS = r"\b(?:" + "|".join(s for s in _SEPARATORS if len(s) > 1) + r")\b"
-_REFERENCE_SEPARATOR = r"(?:[_/-]|" + _SPOKEN_SEPARATORS + r")"
+_REFERENCE_SEPARATOR = r"(?:[._/-]|" + _SPOKEN_SEPARATORS + r")"
 _EMBEDDED_REFERENCE = re.compile(
     r"\b(шкаф(?:а|у|ом|е)?|объект(?:а|у|ом|е)?|проект(?:а|у|ом|е)?)\b"
     rf"[\s:]*(?:(?:номер\b|№)[\s:]*)?"
@@ -347,7 +350,7 @@ def embedded_reference(text: str) -> VoiceReference | None:
 
 
 def question_with_history(
-    question: str, history: list[VoiceExchange], reference: VoiceReference | None = None,
+    question: str, history: list[VoiceExchange], reference: ObjectLookupRequest | None = None,
 ) -> str:
     words = _normalized_words(question)
     follows_up = words in _SHORT_FOLLOWUPS or bool(_FOLLOWUP.search(words))

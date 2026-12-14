@@ -27,13 +27,18 @@ _MATCH = {
 }
 
 
-@pytest.mark.parametrize("spoken", [False, True])
-async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, spoken) -> None:
+@pytest.mark.parametrize("mode", ["direct", "spoken", "dotted", "compact"])
+async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, mode) -> None:
     engine = create_engine("sqlite://")
     real_http_client = httpx.AsyncClient
     provider_requests = []
-    provider_reply = {"status": "found", "match": _MATCH}
-    transcript = "Номер шкафа 25 125 2"
+    spoken = mode != "direct"
+    project = mode in ("dotted", "compact")
+    match = dict(_MATCH, kind="project", cabinet_id=None, cabinet_number=None,
+                 project_number="26_001") if project else _MATCH
+    stored_number = "26_001" if project else "25_125_2"
+    transcript = {"dotted": "26.001.", "compact": "26001."}.get(mode, "Номер шкафа 25 125 2")
+    provider_reply = {"status": "found", "match": match}
 
     with engine.connect() as connection:
         with connection.begin():
@@ -64,6 +69,13 @@ async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, 
             provider_requests.append(request)
             if provider_reply is None:
                 return httpx.Response(500)
+            if request.url.path.endswith("/answer-question"):
+                return httpx.Response(200, json={
+                    "status": "answered",
+                    "answer": "В автоматическом режиме АСУ управляет насосами.",
+                })
+            if mode == "compact" and json.loads(request.content)["number"] == "26001":
+                return httpx.Response(200, json={"status": "not_found", "match": None})
             return httpx.Response(200, json=provider_reply)
 
         def mock_client(**kwargs):
@@ -87,8 +99,10 @@ async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, 
             assert (await api.post(_PATH, json={"number": "25_125_2"})).status_code == 403
             assert not provider_requests
 
-            payload = {"number": "25_125_2", "kind": "cabinet"}
-            expected = {"number": "25_125_2", "status": "found", "match": _MATCH}
+            payload = {"number": "26001" if mode == "compact" else stored_number}
+            if not project:
+                payload["kind"] = "cabinet"
+            expected = {"number": stored_number, "status": "found", "match": match}
             if spoken:
                 buffer = io.BytesIO()
                 with wave.open(buffer, "wb") as wav:
@@ -111,7 +125,7 @@ async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, 
                 assert rejected.json() == {"status": "ask_question"}
                 assert not provider_requests
 
-                transcript = "Да, верно."
+                transcript = "Угу." if mode == "compact" else "Да, верно."
                 response = await api.post(voice_path, headers=_HEADERS, json=body)
                 assert response.json() == {"status": "reference_found"}
                 with connection.begin():
@@ -120,12 +134,31 @@ async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, 
                 response = await api.post(_PATH, headers=_HEADERS, json=payload)
                 assert response.json() == expected
             assert response.status_code == 200
-            assert len(provider_requests) == 1
-            outbound = provider_requests[0]
+            assert len(provider_requests) == (2 if mode == "compact" else 1)
+            if mode == "compact":
+                assert json.loads(provider_requests[0].content) == {"number": "26001"}
+            outbound = provider_requests[-1]
             assert str(outbound.url) == "https://helper.savt.by/internal/telephony/resolve-object"
             assert outbound.headers["x-telephony-secret"] == "test-secret"
-            assert json.loads(outbound.content) == payload
+            assert json.loads(outbound.content) == (
+                {"number": stored_number} if project else payload
+            )
 
+            if spoken:
+                question = "Расскажи про автоматический режим АСУ"
+                answer = await api.post("/internal/telephony/voice-answer", headers=_HEADERS, json={
+                    "question": question, "linkedid": "123.4",
+                })
+                assert answer.json()["status"] == "answered"
+                outbound = provider_requests[-1]
+                assert outbound.url.path.endswith("/answer-question")
+                data = json.loads(outbound.content)
+                assert data["confirmed_object"] == {
+                    "kind": "project" if project else "cabinet", "id": 184 if project else 72,
+                }
+                assert question in data["question"]
+
+            before_unavailable = len(provider_requests)
             provider_reply = None
             if spoken:
                 unavailable = await api.post(voice_path, headers=_HEADERS, json=body)
@@ -136,7 +169,7 @@ async def test_lookup_persists_confirmed_reference_for_active_call(monkeypatch, 
                 assert connection.scalar(select(Call.object_lookup)) == expected
                 connection.execute(update(Call).values(ended_at=datetime.now(UTC)))
             assert (await api.post(_PATH, headers=_HEADERS, json=payload)).status_code == 409
-            assert len(provider_requests) == 2
+            assert len(provider_requests) == before_unavailable + 1
     engine.dispose()
 
 

@@ -3,6 +3,7 @@ import base64
 import binascii
 import hmac
 import logging
+import re
 import struct
 import wave
 from collections.abc import AsyncIterator
@@ -24,11 +25,13 @@ from app.services.aiai import AiaiError
 from app.services.local_synthesis import SileroError
 from app.services.savtassist import (
     CallObjectLookup,
+    ConfirmedObject,
     ObjectLookupRequest,
     QuestionAnswer,
     QuestionRequest,
     SavtAssist,
     SavtAssistError,
+    ScopedQuestionRequest,
 )
 from app.services.vibecode import VibecodeError
 from app.services.voice_answers import (
@@ -46,7 +49,6 @@ from app.services.voice_bot import (
     VoiceAnswerRequest,
     VoiceError,
     VoiceExchange,
-    VoiceReference,
     VoiceSpeech,
     VoiceTurn,
     VoiceTurnRequest,
@@ -111,8 +113,21 @@ async def resolve_call_object(
     return await _resolve_for_call(linkedid, request, client, session)
 
 
+async def _resolve_reference(
+    request: ObjectLookupRequest, client: SavtAssist, *, spoken: bool = False,
+) -> CallObjectLookup:
+    result = await client.resolve_object(request)
+    number = request.number
+    if spoken and result.status == "not_found" and re.fullmatch(r"[0-9]{5}", number):
+        # Speech recognition can remove the pause between the year and serial number.
+        alternative = ObjectLookupRequest(number=f"{number[:2]}_{number[2:]}", kind=request.kind)
+        return await client.resolve_object(alternative)
+    return result
+
+
 async def _resolve_for_call(
-    linkedid: str, request: ObjectLookupRequest, client: SavtAssist, session: AsyncSession
+    linkedid: str, request: ObjectLookupRequest, client: SavtAssist, session: AsyncSession,
+    *, spoken: bool = False,
 ) -> CallObjectLookup:
     async with session.begin():
         row = (
@@ -127,7 +142,7 @@ async def _resolve_for_call(
             raise HTTPException(409, "Звонок уже завершён")
 
     try:
-        result = await client.resolve_object(request)
+        result = await _resolve_reference(request, client, spoken=spoken)
     except SavtAssistError as error:
         raise HTTPException(502, str(error)) from None
 
@@ -140,6 +155,7 @@ async def _resolve_for_call(
         )
         if saved is None:
             raise HTTPException(409, "Звонок завершился во время поиска")
+    log.info("voice object lookup status=%s", result.status)
     return result
 
 
@@ -202,10 +218,10 @@ async def _reference_turn(
         try:
             if dialogue.linkedid:
                 lookup = await _resolve_for_call(
-                    dialogue.linkedid, dialogue.reference, client, session
+                    dialogue.linkedid, dialogue.reference, client, session, spoken=True,
                 )
             else:
-                lookup = await client.resolve_object(dialogue.reference)
+                lookup = await _resolve_reference(dialogue.reference, client, spoken=True)
         except (SavtAssistError, HTTPException, SQLAlchemyError) as error:
             log.warning("voice reference lookup failed type=%s", type(error).__name__)
             lookup = None
@@ -249,13 +265,30 @@ async def _voice_deadline(linkedid: str | None = None) -> AsyncIterator[None]:
 
 async def _spoken_answer(
     question: str, history: list[VoiceExchange], client: SavtAssist, speech: VoiceSpeech,
-    reference: VoiceReference | None = None,
+    lookup: CallObjectLookup | None = None,
 ) -> tuple[VoiceTurn, bytes]:
     started = perf_counter()
     answer = phone_channel_answer(question)
     if answer is None:
+        reference = None
+        confirmed_object = None
+        if lookup is not None and lookup.match is not None:
+            match = lookup.match
+            if match.kind == "cabinet":
+                object_id, number = match.cabinet_id, match.cabinet_number
+            else:
+                object_id, number = match.project_id, match.project_number
+            mentioned = embedded_reference(question)
+            if mentioned is None or (
+                mentioned.number in (lookup.number, number) and mentioned.kind == match.kind
+            ):
+                reference = ObjectLookupRequest(number=number or lookup.number, kind=match.kind)
+                if object_id is not None:
+                    confirmed_object = ConfirmedObject(kind=match.kind, id=object_id)
         query = question_with_history(question, history, reference)
-        result = await client.answer_question(QuestionRequest(question=query))
+        result = await client.answer_question(ScopedQuestionRequest(
+            question=query, confirmed_object=confirmed_object,
+        ))
         answer = result.answer
     looked_up = perf_counter()
     if answer is None:
@@ -309,16 +342,18 @@ def _clarify_fault(text: str, pending: str, *, asking_location: bool) -> VoiceTu
     return _ready_question(question)
 
 
-async def _confirmed_reference(session: AsyncSession, linkedid: str) -> VoiceReference | None:
-    async with session.begin():
-        raw = await session.scalar(select(Call.object_lookup).where(
-            Call.linkedid == linkedid, Call.ended_at.is_(None),
-        ))
-    if raw is None:
-        return None
-    lookup = CallObjectLookup.model_validate(raw)
-    if lookup.status == "found" and lookup.match is not None:
-        return VoiceReference(number=lookup.number, kind=lookup.match.kind)
+async def _confirmed_lookup(session: AsyncSession, linkedid: str) -> CallObjectLookup | None:
+    try:
+        async with session.begin():
+            raw = await session.scalar(select(Call.object_lookup).where(
+                Call.linkedid == linkedid, Call.ended_at.is_(None),
+            ))
+        if raw is not None:
+            lookup = CallObjectLookup.model_validate(raw)
+            if lookup.status == "found":
+                return lookup
+    except (SQLAlchemyError, ValidationError, OSError) as error:
+        log.warning("voice context unavailable type=%s", type(error).__name__)
     return None
 
 
@@ -344,14 +379,17 @@ async def _process_audio(
             prompt = small_talk_prompt(question)
             if prompt is not None:
                 return VoiceTurn(status="small_talk", prompt=prompt), b""
+        if dialogue is not None and session is not None:
+            can_lookup = intent == "question" and dialogue.stage == "reference"
+            can_confirm = dialogue.stage == "confirm_reference" and (
+                intent == "question" or confirms_reference(question)
+            )
+            if can_lookup or can_confirm:
+                reference_turn = await _reference_turn(question, dialogue, client, speech, session)
+                if reference_turn is not None:
+                    return reference_turn
         if intent != "question":
             return VoiceTurn(status=intent), b""
-        if dialogue is not None and dialogue.stage in ("reference", "confirm_reference") and (
-            session is not None
-        ):
-            reference_turn = await _reference_turn(question, dialogue, client, speech, session)
-            if reference_turn is not None:
-                return reference_turn
 
         if requires_specialist(question):
             return VoiceTurn(status="operator"), b""
@@ -370,7 +408,10 @@ async def _process_audio(
             return VoiceTurn(status="repeat"), b""
         if dialogue is not None and dialogue.prepare_question:
             return _prepare_question(question, dialogue), b""
-        return await _spoken_answer(question, history, client, speech)
+        lookup = None
+        if dialogue is not None and dialogue.linkedid and session is not None:
+            lookup = await _confirmed_lookup(session, dialogue.linkedid)
+        return await _spoken_answer(question, history, client, speech, lookup)
 
 
 def _with_audio(turn: VoiceTurn, audio: bytes) -> VoiceTurn:
@@ -440,13 +481,8 @@ async def voice_answer(
             return VoiceTurn(status=safety)
         if requires_specialist(data.question):
             return VoiceTurn(status="operator")
-        reference = None
-        if data.linkedid:
-            try:
-                reference = await _confirmed_reference(session, data.linkedid)
-            except (SQLAlchemyError, ValidationError, OSError) as error:
-                log.warning("voice context unavailable type=%s", type(error).__name__)
+        lookup = await _confirmed_lookup(session, data.linkedid) if data.linkedid else None
         turn, audio = await _spoken_answer(
-            data.question, data.history, client, _speech(settings, http), reference,
+            data.question, data.history, client, _speech(settings, http), lookup,
         )
         return _with_audio(turn, audio)

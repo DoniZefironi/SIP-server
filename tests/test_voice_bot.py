@@ -38,6 +38,7 @@ def _wav(pcm: bytes, *, rate: int = 8000) -> bytes:
     ("text", "number", "kind"),
     [
         ("Объект 25 125.", "25_125", "project"),
+        ("26.001.", "26_001", None),
         ("Номер шкафа 25 125 2", "25_125_2", "cabinet"),
         ("двадцать пять сто двадцать пять два", "25_125_2", None),
         ("Шкаф № 025 дефис 01 дробь 2", "025-01/2", "cabinet"),
@@ -671,7 +672,7 @@ async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch
         if request.url.host == "stt.api.cloud.yandex.net":
             return httpx.Response(200, json={"result": next(spoken)})
         if request.url.host == "helper.savt.by":
-            searches.append(json.loads(request.content)["question"])
+            searches.append(json.loads(request.content))
             return httpx.Response(200, json={"status": "answered", "answer": _ANSWER})
         assert request.url.host == "tts.api.cloud.yandex.net"
         return httpx.Response(200, content=_PCM)
@@ -718,6 +719,7 @@ async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch
         assert answer.status_code == 200, answer.text
         assert answer.json()["status"] == "answered"
     assert len(searches) == 1
-    assert "Подтверждённый номер шкафа 25_125_2" in searches[0]
-    assert question in searches[0]
-    assert "555" not in searches[0]
+    assert searches[0]["confirmed_object"] == {"kind": "cabinet", "id": 2}
+    assert "Подтверждённый номер шкафа 25_125_2" in searches[0]["question"]
+    assert question in searches[0]["question"]
+    assert "555" not in searches[0]["question"]

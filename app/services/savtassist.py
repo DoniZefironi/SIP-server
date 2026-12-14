@@ -48,6 +48,15 @@ class QuestionRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000, strict=True)
 
 
+class ConfirmedObject(BaseModel):
+    kind: ObjectKind
+    id: int = Field(strict=True, gt=0, le=2_147_483_647)
+
+
+class ScopedQuestionRequest(QuestionRequest):
+    confirmed_object: ConfirmedObject | None = None
+
+
 class QuestionAnswer(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
