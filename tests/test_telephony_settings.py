@@ -113,6 +113,30 @@ async def test_voice_bot_switch_uses_the_existing_astdb_flag(station: Station) -
 
 
 @pytest.mark.usefixtures("admin_session")
+async def test_blacklist_manages_normalized_numbers_and_existing_keys(station: Station) -> None:
+    url = "/api/settings/blacklist"
+    station.values["savt-blacklist", "80291112233"] = "1"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as api:
+        for invalid in ("1001", "+375291234567\nAction: DBPut"):
+            assert (await api.post(url, json={"number": invalid})).status_code == 422
+        assert not station.writes
+
+        for formatted in ("+375 (29) 123-45-67", "80291234567"):
+            added = await api.post(url, json={"number": formatted})
+            assert added.status_code == 200
+            assert added.json() == {"number": "375291234567"}
+        assert (await api.get(url)).json() == {"numbers": ["375291234567", "80291112233"]}
+
+        for key in ("375291234567", "375291234567", "80291112233"):
+            assert (await api.delete(f"{url}/{key}")).status_code == 204
+        assert (await api.get(url)).json() == {"numbers": []}
+        station.connected = False
+        assert (await api.get(url)).status_code == 503
+
+
+@pytest.mark.usefixtures("admin_session")
 async def test_call_outputs_switch_uses_database_without_asterisk(monkeypatch) -> None:
     database = AsyncMock()
 

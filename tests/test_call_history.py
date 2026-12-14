@@ -93,6 +93,45 @@ async def test_bot_call_duration_is_returned_in_list_and_detail(
     assert listing.json()["items"][0]["talk_seconds"] == detail.json()["talk_seconds"] == seconds
 
 
+@pytest.mark.parametrize(("has_full", "has_message"), [(True, True), (False, True), (True, False)])
+async def test_after_hours_playback_keeps_two_independent_variants(
+    monkeypatch, admin_session, tmp_path, has_full, has_message,
+):
+    full = tmp_path / "call.wav"
+    message = tmp_path / "message.wav"
+    for path, available, frames in ((full, has_full, 20), (message, has_message, 5)):
+        if available:
+            with wave.open(str(path), "wb") as wav:
+                wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                wav.writeframes(bytes(frames * 2))
+    now = datetime(2026, 12, 14, tzinfo=UTC)
+    call = Call(
+        id=1, direction="incoming", started_at=now, ended_at=now, sector_by_default=False,
+        outcome=Outcome.MESSAGE_AFTERHOURS if has_message else Outcome.ABANDONED_MENU,
+        recording=str(full.with_suffix("")), message_file=str(message),
+    )
+
+    async def db_session():
+        yield AsyncMock(
+            get=AsyncMock(side_effect=lambda model, _: call if model is Call else None),
+            scalars=AsyncMock(return_value=Mock(all=lambda: [])),
+        )
+
+    monkeypatch.setattr("app.api.calls.get_settings", lambda: Settings(recordings_dir=tmp_path))
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        detail = (await api.get("/api/calls/1")).json()
+        assert detail["has_recording"] is has_full
+        assert detail["has_message"] is has_message
+        for kind, path, available in (("mix", full, has_full), ("message", message, has_message)):
+            audio = await api.get(f"/api/calls/1/audio/{kind}")
+            assert audio.status_code == (200 if available else 404)
+            if available:
+                assert audio.content == path.read_bytes()
+
+
 @pytest.mark.parametrize(
     ("outcome", "skip_reason", "speaker"),
     [

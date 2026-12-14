@@ -89,6 +89,16 @@ skip_steps = [
 if not any(b"savt-skip-bot/" in line for line in skip_steps):
     raise SystemExit("В исходном dialplan не найден маршрут пропуска бота.")
 separator = b"\r\n" if b"\r\n" in reception else b"\n"
+blacklist_anchor = b" same => n,GotoIf(${DB_EXISTS(savt-blacklist/${NUM})}?blocked)" + separator
+blacklist_steps = b"".join(
+    line for line in source[source_start:source_end].splitlines(keepends=True)
+    if b"SAVT_BLOCK_NUM" in line
+).replace(b"\n", separator)
+if blacklist_steps and blacklist_steps not in reception:
+    if b"SAVT_BLOCK_NUM" in reception or reception.count(blacklist_anchor) != 1:
+        raise SystemExit("Не удалось обновить чёрный список. Сверьте рабочий [reception].")
+    reception = reception.replace(blacklist_anchor, blacklist_anchor + blacklist_steps, 1)
+    active = active[:start] + reception + active[end:]
 skip_block = b"".join(skip_steps).replace(b"\n", separator)
 if skip_block not in reception:
     start_events = list(re.finditer(
@@ -102,15 +112,49 @@ if skip_block not in reception:
 
 start, end = context_bounds(active, "reception")
 closed_step = re.compile(
-    rb"(?m)^[ \t]*same[ \t]*=>[ \t]*n\(closed\),ExecIf\([^\r\n]*"
+    rb"(?m)^[ \t]*same[ \t]*=>[ \t]*n(?:\(closed\))?,ExecIf\([^\r\n]*"
     rb"Gosub\(voice-bot-pilot,s,1\(journal,_afterhours\)\)\)[ \t]*\r?$"
 )
-source_closed = closed_step.findall(source[source_start:source_end])
+source_reception = source[source_start:source_end]
+source_closed = closed_step.findall(source_reception)
 reception = active[start:end]
-if len(source_closed) != 1 or len(closed_step.findall(reception)) != 1:
+active_closed = closed_step.findall(reception)
+if len(source_closed) != 1 or len(active_closed) != 1:
     raise SystemExit("Не найдено условие запуска бота в нерабочее время в [reception].")
-replacement = source_closed[0] + (b"\r" if b"\r\n" in reception else b"")
+separator = b"\r\n" if b"\r\n" in reception else b"\n"
+afterhours_steps = source_reception[
+    source_reception.index(b" same => n(closed),Set(SAVT_AFTERHOURS_RECORDING=1)"):
+    source_reception.index(source_closed[0])
+].replace(b"\n", separator)
+replacement = source_closed[0] + (b"\r" if separator == b"\r\n" else b"")
+if afterhours_steps not in reception:
+    if b"n(closed)," not in active_closed[0]:
+        raise SystemExit("Не найдено начало нерабочего сценария в [reception].")
+    answer = b" same => n(schedule),Answer()" + separator
+    wait = b" same => n,Wait(1)" + separator
+    open_step = b" same => n(open),Set(TRIES=0)" + separator
+    if answer + wait in reception:
+        if reception.count(open_step) != 1:
+            raise SystemExit("Не найдено начало рабочего сценария в [reception].")
+        reception = reception.replace(answer + wait, answer, 1)
+        if open_step + wait not in reception:
+            reception = reception.replace(open_step, open_step + wait, 1)
+    replacement = afterhours_steps + replacement
 active = active[:start] + closed_step.sub(lambda _: replacement, reception) + active[end:]
+
+start, end = context_bounds(active, "leavemsg")
+source_start, source_end = context_bounds(source, "leavemsg")
+message = active[start:end]
+separator = b"\r\n" if b"\r\n" in message else b"\n"
+stop_recording = b"exten => s,1,StopMixMonitor()" + separator
+stop_step = next(
+    line for line in source[source_start:source_end].splitlines(keepends=True)
+    if line.startswith(b"exten => s,1,") and b"StopMixMonitor()" in line
+).replace(b"\n", separator)
+if stop_step not in message:
+    if message.count(stop_recording) != 1:
+        raise SystemExit("Не найдена остановка записи перед голосовым сообщением в [leavemsg].")
+    active = active[:start] + message.replace(stop_recording, stop_step, 1) + active[end:]
 
 start, end = context_bounds(active, "sector")
 sector = active[start:end]
@@ -217,7 +261,10 @@ mv -fT -- "$candidate" "$extensions"
 if ! timeout 10s asterisk -rx 'dialplan reload' ||
    ! timeout 5s asterisk -rx 'dialplan show voice-bot-pilot' | grep -F "$agi_file" ||
    ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F 'savt-skip-bot/' ||
+   ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F 'savt-blacklist/${SAVT_BLOCK_NUM}' ||
    ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F '= "afterhours"' ||
+   ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F 'sub-record-incoming,s,1(,afterhours)' ||
+   ! timeout 5s asterisk -rx 'dialplan show leavemsg' | grep -F 'SAVT_AFTERHOURS_RECORDING' ||
    ! timeout 5s asterisk -rx 'dialplan show sub-record-incoming' | grep -F 'MixMonitor(' ||
    ! timeout 5s asterisk -rx 'dialplan show sector' | grep -F 'Gosub(sub-record-incoming,s,1(b))'; then
   cp -p -- "$backup" "$candidate"

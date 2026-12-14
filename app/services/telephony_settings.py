@@ -16,6 +16,7 @@ _FAMILY = "savt"
 _SETTINGS_KEY = "telephony_settings"
 _VOICE_BOT_KEY = "voice_bot_enabled"
 _HOLIDAYS = "savt-holiday"
+_BLACKLIST = "savt-blacklist"
 
 # Позиции совпадают с третьим аргументом sub-setting в extensions.conf.
 _DEFAULTS = {
@@ -125,6 +126,16 @@ class StationSettings:
 
     async def delete_holiday(self, value: date) -> None:
         await self._db.delete(_HOLIDAYS, value.isoformat().replace("-", ""))
+
+    async def blocked_numbers(self) -> list[str]:
+        values = await self._db.list_family(_BLACKLIST)
+        return sorted(key for key in values if re.fullmatch(r"[0-9]{1,15}", key))
+
+    async def block_number(self, key: str) -> None:
+        await self._db.put(_BLACKLIST, key, "1")
+
+    async def unblock_number(self, key: str) -> None:
+        await self._db.delete(_BLACKLIST, key)
 
 
 def _work_days(value: str) -> list[Weekday]:

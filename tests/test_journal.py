@@ -83,15 +83,22 @@ def test_wait_timeout_goes_to_message() -> None:
     assert call.caller_raw == "101"
 
 
-def test_after_hours_message() -> None:
+@pytest.mark.parametrize("with_bot", [False, True])
+def test_after_hours_message_keeps_full_recording(with_bot: bool) -> None:
+    bot_events = [stage("bot_started")] if with_bot else []
     call = run(
         stage("start", Number="+375291234567"),
+        user("SavtRecording", File="/srv/recordings/calls/full", Source="afterhours"),
+        *bot_events,
         stage("afterhours"),
         user("SavtMessage", File="m.wav"),
         hangup(),
     )
     assert call.outcome == Outcome.MESSAGE_AFTERHOURS
     assert call.sector is None
+    assert call.recording == "/srv/recordings/calls/full"
+    assert call.message_file == "m.wav"
+    assert call.bot_started_at == (T0 + timedelta(seconds=20) if with_bot else None)
 
 
 @pytest.mark.parametrize("sector", [None, "2"])

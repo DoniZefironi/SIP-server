@@ -74,6 +74,12 @@ def _new_call(message: Message, now: datetime) -> Call:
     )
 
 
+def _mark_bot_started(call: Call, now: datetime) -> None:
+    call.bot_started_at = call.bot_started_at or now
+    if call.bot_resolved is None:
+        call.bot_resolved = False
+
+
 def apply_event(call: Call | None, message: Message, now: datetime) -> Call | None:
     """Учесть событие в звонке. Возвращает звонок, который нужно сохранить, или None."""
     event = message.get("Event")
@@ -94,6 +100,8 @@ def apply_event(call: Call | None, message: Message, now: datetime) -> Call | No
                 call.sector_by_default = True
             case "sector":
                 call.sector = _int(message.get("Sector"))
+            case "bot_started":
+                _mark_bot_started(call, now)
             case "bot_answered" if call.outcome in (
                 None, Outcome.ABANDONED_MENU, Outcome.ABANDONED_QUEUE
             ):
@@ -116,9 +124,7 @@ def apply_event(call: Call | None, message: Message, now: datetime) -> Call | No
                 case "SavtRecording":
                     call.recording = message.get("File")
                     if message.get("Source") == "bot":
-                        call.bot_started_at = call.bot_started_at or now
-                        if call.bot_resolved is None:
-                            call.bot_resolved = False
+                        _mark_bot_started(call, now)
                 case "SavtRing":
                     call.ring_target = message.get("Target")
                 case "SavtMessage":

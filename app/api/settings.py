@@ -2,13 +2,14 @@ from collections.abc import AsyncIterator
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, StrictBool, computed_field, model_validator
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, computed_field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ami.client import AmiError
 from app.db.session import get_session
 from app.services.call_outputs import BitrixContent, read_call_output_settings, update_call_outputs
+from app.services.phones import normalize_phone
 from app.services.telephony_settings import StationSettings, TelephonySettings, VoiceBotMode
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -16,6 +17,14 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 class Holidays(BaseModel):
     dates: list[date]
+
+
+class Blacklist(BaseModel):
+    numbers: list[str]
+
+
+class BlockedNumber(BaseModel):
+    number: str = Field(max_length=40, pattern=r"^\+?[0-9 ()-]+$")
 
 
 class LegacyEnabledSetting(BaseModel):
@@ -142,3 +151,24 @@ async def add_holiday(day: date, station: Station) -> None:
 @router.delete("/holidays/{day}", status_code=204)
 async def delete_holiday(day: date, station: Station) -> None:
     await station.delete_holiday(day)
+
+
+@router.get("/blacklist")
+async def read_blacklist(station: Station) -> Blacklist:
+    return Blacklist(numbers=await station.blocked_numbers())
+
+
+@router.post("/blacklist")
+async def block_number(entry: BlockedNumber, station: Station) -> BlockedNumber:
+    if (number := normalize_phone(entry.number)) is None:
+        raise HTTPException(422, "Укажите полный телефонный номер")
+    key = number.removeprefix("+")
+    await station.block_number(key)
+    return BlockedNumber(number=key)
+
+
+@router.delete("/blacklist/{key}", status_code=204)
+async def unblock_number(
+    key: Annotated[str, Path(pattern=r"^[0-9]{1,15}$")], station: Station,
+) -> None:
+    await station.unblock_number(key)
