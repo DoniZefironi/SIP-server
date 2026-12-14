@@ -280,6 +280,9 @@ async def get_call(
         if bitrix is not None and kind != "chat":
             item.target_url = bitrix.card_url(kind, id_)
         out_deliveries.append(item)
+    full_missing_completed = (
+        has_full_variant and job.full_transcript is None and status == "completed"
+    )
     return CallDetail(
         **details.model_dump(),
         caller_name=callers[0] if len(callers) == 1 else None,
@@ -293,10 +296,18 @@ async def get_call(
         transcript=transcript,
         full_transcript=job.full_transcript if has_full_variant else None,
         full_transcription_status=(
-            ("completed" if job.full_transcript is not None else status)
+            (
+                "completed" if job.full_transcript is not None
+                else "failed" if full_missing_completed
+                else status
+            )
             if has_full_variant else None
         ),
-        full_transcription_error=error if short_ready else None,
+        full_transcription_error=(
+            "Полная расшифровка не была сохранена" if full_missing_completed
+            else error if short_ready
+            else None
+        ),
         summary_status=job.summary_status if job is not None else None,
         summary_error=job.summary_error if job is not None else None,
         summary=job.summary if job is not None else None,
@@ -386,12 +397,12 @@ async def retranscribe_voicemail(
             raise HTTPException(404, "Звонок не найден")
         call, has_full = row
         job = await session.get(RecordingJob, call_id, with_for_update=True)
-        if job is not None and job.audio_kind == "fullmsg":
+        if job is not None and job.audio_kind == "fullmsg" and job.full_transcript is not None:
             return
         if (
-            not has_full or job is None or job.audio_kind != "message"
+            not has_full or job is None or job.audio_kind not in ("message", "fullmsg")
             or not await run_in_threadpool(
-                ready_recording, call, "mix", get_settings().recordings_dir,
+                ready_recording, call, "client", get_settings().recordings_dir,
             )
         ):
             raise HTTPException(409, "Полная запись голосового сообщения недоступна")

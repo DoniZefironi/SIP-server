@@ -164,7 +164,8 @@ class RecordingJob(Base):
     __tablename__ = "recording_jobs"
     __table_args__ = (
         CheckConstraint(
-            "audio_kind IN ('mix', 'message', 'fullmsg')", name="ck_recording_jobs_audio_kind"
+            "audio_kind IN ('mix', 'message', 'fullmsg', 'client')",
+            name="ck_recording_jobs_audio_kind",
         ),
         CheckConstraint(
             "transcription_status IN "

@@ -136,3 +136,65 @@ async def test_compare_models_reuses_same_tracks_without_saving_results(monkeypa
     output = capsys.readouterr().out
     assert "Дорожек для распознавания: 2" in output
     assert "Текст small" in output and "Текст medium" in output
+
+
+async def test_local_worker_transcribes_fullmsg_message_then_client_only(
+    tmp_path, monkeypatch,
+) -> None:
+    base = tmp_path / "call"
+    message = tmp_path / "message.wav"
+    (tmp_path / "call-client.wav").write_bytes(mono_wav(b"\x01\x00" * 8000))
+    (tmp_path / "call-staff.wav").write_bytes(mono_wav(b"\x02\x00" * 8000))
+    (tmp_path / "call.wav").write_bytes(mono_wav(b"\x03\x00" * 8000))
+    message.write_bytes(mono_wav(b"\x04\x00" * 8000))
+    call = Call(
+        id=18, ended_at=datetime.now(UTC), recording=str(base), message_file=str(message),
+        outcome=Outcome.MESSAGE_AFTERHOURS,
+    )
+    job = RecordingJob(
+        call_id=18, audio_kind="fullmsg", transcription_status=Status.PENDING,
+        retry_count=0, summary_status="pending",
+    )
+    seen_markers = []
+
+    class Model:
+        def transcribe(self, stream, *, language, vad_filter, word_timestamps, vad_parameters):
+            assert language == "ru" and vad_filter is True
+            assert word_timestamps is False and vad_parameters is None
+            marker = stream.getvalue()[44]
+            seen_markers.append(marker)
+            text = "Перезвоните." if marker == 4 else "Алло, есть кто? Перезвоните."
+            return iter([SimpleNamespace(start=0, text=text, words=None)]), None
+
+    class Session:
+        async def get(self, model, call_id):
+            assert model is Call and call_id == 18
+            return call
+
+    session = Session()
+
+    async def next_job(current_session):
+        assert current_session is session
+        return job
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    monkeypatch.setattr(local_transcription, "SessionLocal", SimpleNamespace(begin=begin))
+    monkeypatch.setattr(local_transcription, "_next_job", next_job)
+    settings = Settings(_env_file=None, transcription_provider="local", recordings_dir=tmp_path)
+    whisper = LocalWhisper(Model())
+
+    assert await local_transcription.transcribe_local_next(settings, whisper)
+    assert job.transcription_status == Status.PENDING
+    assert job.transcript == "Перезвоните."
+    assert job.full_transcript is None
+    assert job.dialogue_channels is False
+
+    assert await local_transcription.transcribe_local_next(settings, whisper)
+    assert job.transcription_status == Status.COMPLETED
+    assert job.transcript == "Перезвоните."
+    assert job.full_transcript == "Алло, есть кто? Перезвоните."
+    assert job.dialogue_channels is False
+    assert seen_markers == [4, 1]

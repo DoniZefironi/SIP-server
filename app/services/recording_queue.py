@@ -48,21 +48,31 @@ def _ready_jobs(
         afterhours_abandoned = (
             call.id in full_afterhours_ids and call.outcome in _BOT_MISSED_OUTCOMES
         )
-        conversation = (
-            call.outcome in _CONVERSATION_OUTCOMES or abandoned_after_bot or afterhours_abandoned
-        )
-        kind: AudioKind = "mix" if conversation else "message"
+        conversation = call.outcome in _CONVERSATION_OUTCOMES or abandoned_after_bot
+        if conversation:
+            kind: AudioKind = "mix"
+        elif afterhours_abandoned:
+            kind = "client"
+        else:
+            kind = "message"
         ready = ready_recording(call, kind, root) is not None
-        job_kind = kind
+        job_kind: str = kind
         skip_delivery = abandoned_after_bot or afterhours_abandoned
         if kind == "message" and call.id in full_afterhours_ids:
-            has_full = ready_recording(call, "mix", root) is not None
-            if not (has_full and ready) and call.ended_at is not None:
+            has_client = ready_recording(call, "client", root) is not None
+            fallback_kind: AudioKind = "mix" if call.bot_started_at is not None else "client"
+            has_fallback = (
+                has_client if fallback_kind == "client"
+                else ready_recording(call, "mix", root) is not None
+            )
+            if not (has_client and ready) and call.ended_at is not None:
                 if datetime.now(UTC) - call.ended_at < _WAV_FINALIZE_GRACE:
                     continue
-            if has_full:
-                job_kind = "fullmsg" if ready else "mix"
-                skip_delivery = not ready
+            if ready and has_client:
+                job_kind = "fullmsg"
+            elif not ready and has_fallback:
+                job_kind = fallback_kind
+                skip_delivery = True
                 ready = True
         if ready:
             jobs.append({

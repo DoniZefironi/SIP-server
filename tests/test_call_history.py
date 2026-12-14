@@ -140,6 +140,69 @@ async def test_after_hours_playback_keeps_two_independent_variants(
                 assert audio.content == path.read_bytes()
 
 
+async def test_retranscribe_voicemail_requires_client_track_and_repairs_missing_full_text(
+    monkeypatch, admin_session, tmp_path,
+):
+    mix = tmp_path / "call.wav"
+    client = tmp_path / "call-client.wav"
+    message = tmp_path / "message.wav"
+    for path in (mix, message):
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(20))
+    now = datetime(2026, 12, 14, tzinfo=UTC)
+    call = Call(
+        id=7, direction="incoming", started_at=now, ended_at=now, sector_by_default=False,
+        outcome=Outcome.MESSAGE_AFTERHOURS, recording=str(mix.with_suffix("")),
+        message_file=str(message),
+    )
+    job = RecordingJob(
+        call_id=7, audio_kind="fullmsg", transcription_status="completed",
+        transcript="Перезвоните.", full_transcript=None,
+    )
+
+    class Transaction:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def db_session():
+        yield AsyncMock(
+            begin=Mock(return_value=Transaction()),
+            execute=AsyncMock(return_value=Mock(one_or_none=lambda: (call, True))),
+            get=AsyncMock(side_effect=lambda model, *args, **kw: call if model is Call else job),
+            scalars=AsyncMock(return_value=Mock(all=lambda: [])),
+        )
+
+    monkeypatch.setattr("app.api.calls.get_settings", lambda: Settings(recordings_dir=tmp_path))
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        detail = (await api.get("/api/calls/7")).json()
+        assert detail["transcription_status"] == "completed"
+        assert detail["full_transcription_status"] == "failed"
+        assert detail["full_transcription_error"] == "Полная расшифровка не была сохранена"
+
+        missing_client = await api.post(
+            "/api/calls/7/retranscribe-voicemail", headers={"X-SAVT-CSRF": "1"},
+        )
+        assert missing_client.status_code == 409
+
+        with wave.open(str(client), "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(20))
+
+        requeued = await api.post(
+            "/api/calls/7/retranscribe-voicemail", headers={"X-SAVT-CSRF": "1"},
+        )
+        assert requeued.status_code == 204
+        assert job.audio_kind == "fullmsg"
+        assert job.transcription_status == "pending"
+
+
 @pytest.mark.parametrize(
     ("outcome", "skip_reason", "speaker"),
     [

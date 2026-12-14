@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Protocol
 
 from app.db.models import Call
-from app.services.recordings import ready_recording
+from app.services.recordings import AudioKind, ready_recording
 
 _MAX_RECORDING_BYTES = 60_000_000
 _AUDIO_CHUNK_BYTES = 8_000_000
@@ -54,12 +54,17 @@ class RecordingRecognizer(Protocol):
 
 
 def recording_paths(call: Call, kind: str, root: Path) -> list[Path]:
-    if kind in ("mix", "fullmsg"):
+    if kind == "mix":
         caller = ready_recording(call, "client", root)
         staff = ready_recording(call, "staff", root)
         if caller is not None and staff is not None:
             return [caller, staff]
-    path = ready_recording(call, "message" if kind == "message" else "mix", root)
+    audio_kind: AudioKind = (
+        "client" if kind in ("client", "fullmsg")
+        else "message" if kind == "message"
+        else "mix"
+    )
+    path = ready_recording(call, audio_kind, root)
     if path is None:
         raise RecordingError("Запись недоступна", retryable=True)
     return [path]

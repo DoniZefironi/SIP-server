@@ -7,6 +7,7 @@ from pathlib import Path
 from app.db.models import Call, RecordingJob
 from app.services.journal import Outcome
 from app.services.recording_queue import _ready_jobs
+from app.services.recording_transcript import recording_paths
 from app.services.recordings import ready_recording
 from app.services.transcription import (
     Status,
@@ -72,20 +73,63 @@ def test_transcription_uses_aligned_channels_and_falls_back_to_mix(tmp_path: Pat
         assert stereo.readframes(2) == b"\x01\x02\x05\x06\x03\x04\x00\x00"
 
 
-def test_full_voicemail_is_selected_only_for_confirmed_recording(tmp_path: Path) -> None:
+def test_full_voicemail_is_selected_only_for_confirmed_client_track(tmp_path: Path) -> None:
     full = tmp_path / "call.wav"
+    client = tmp_path / "call-client.wav"
+    staff = tmp_path / "call-staff.wav"
     message = tmp_path / "message.wav"
     write_wav(full, b"\x01\x02" * 20)
+    write_wav(staff, b"\x05\x06" * 20)
     write_wav(message, b"\x03\x04" * 5)
+    ended_at = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
     call = Call(
-        id=1, outcome=Outcome.MESSAGE_AFTERHOURS, ended_at=datetime.now(UTC),
+        id=1, outcome=Outcome.MESSAGE_AFTERHOURS, ended_at=ended_at,
         recording=str(full.with_suffix("")), message_file=str(message),
     )
+    # Без дорожки клиента полная расшифровка не включается, чтобы не расшифровывать АТС из mix.
+    assert _ready_jobs([call], tmp_path, frozenset({1}))[0]["audio_kind"] == "message"
+
+    write_wav(client, b"\x07\x08" * 20)
     assert _ready_jobs([call], tmp_path)[0]["audio_kind"] == "message"
     job = _ready_jobs([call], tmp_path, frozenset({1}))[0]
-    assert job["audio_kind"] == "fullmsg"
-    audio, _ = _wav_content(call, "fullmsg", tmp_path)
-    assert b64decode(audio) == full.read_bytes()
+    assert job == {"call_id": 1, "audio_kind": "fullmsg", "bitrix_routing_status": "pending"}
+    audio, dialogue = _wav_content(call, "fullmsg", tmp_path)
+    assert not dialogue
+    assert b64decode(audio) == client.read_bytes()
+    assert recording_paths(call, "fullmsg", tmp_path) == [client]
+
+
+def test_afterhours_without_voicemail_uses_client_track_unless_bot_ran(tmp_path: Path) -> None:
+    full = tmp_path / "call.wav"
+    client = tmp_path / "call-client.wav"
+    staff = tmp_path / "call-staff.wav"
+    empty_message = tmp_path / "message.wav"
+    write_wav(full, b"\x01\x02" * 20)
+    write_wav(client, b"\x07\x08" * 20)
+    write_wav(staff, b"\x05\x06" * 20)
+    write_wav(empty_message, b"")
+    stem = str(full.with_suffix(""))
+    ended_at = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+    calls = [
+        Call(id=1, outcome=Outcome.ABANDONED_MENU, recording=stem, ended_at=ended_at),
+        Call(
+            id=2, outcome=Outcome.MESSAGE_AFTERHOURS, recording=stem,
+            message_file=str(empty_message), ended_at=ended_at,
+        ),
+        Call(
+            id=3, outcome=Outcome.MESSAGE_AFTERHOURS, recording=stem,
+            message_file=str(empty_message), bot_started_at=ended_at, ended_at=ended_at,
+        ),
+    ]
+    assert _ready_jobs(calls, tmp_path, frozenset({1, 2, 3})) == [
+        {"call_id": 1, "audio_kind": "client", "bitrix_routing_status": "skipped"},
+        {"call_id": 2, "audio_kind": "client", "bitrix_routing_status": "skipped"},
+        {"call_id": 3, "audio_kind": "mix", "bitrix_routing_status": "skipped"},
+    ]
+    assert recording_paths(calls[0], "client", tmp_path) == [client]
+    audio, dialogue = _wav_content(calls[0], "client", tmp_path)
+    assert not dialogue
+    assert b64decode(audio) == client.read_bytes()
 
 
 def test_voicemail_transcribes_message_before_full_recording() -> None:
@@ -94,12 +138,12 @@ def test_voicemail_transcribes_message_before_full_recording() -> None:
 
     complete_transcription(job, "Прошу перезвонить.")
     assert job.transcription_status == Status.PENDING
-    assert transcription_audio_kind(job) == "fullmsg"
+    assert transcription_audio_kind(job) == "client"
 
-    complete_transcription(job, "Здравствуйте. Прошу перезвонить.")
+    complete_transcription(job, "Алло, слышно? Прошу перезвонить.")
     assert job.transcription_status == Status.COMPLETED
     assert job.transcript == "Прошу перезвонить."
-    assert job.full_transcript == "Здравствуйте. Прошу перезвонить."
+    assert job.full_transcript == "Алло, слышно? Прошу перезвонить."
 
 
 def test_bot_recordings_are_queued_even_when_a_human_did_not_answer(tmp_path: Path) -> None:

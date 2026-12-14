@@ -21,7 +21,7 @@ from app.services.recording_transcript import (
     recognize_tracks,
     recording_paths,
 )
-from app.services.recordings import ready_recording, stereo_wav
+from app.services.recordings import AudioKind, ready_recording, stereo_wav
 from app.services.speechkit import SpeechKit, SpeechKitError
 from app.services.vibecode import VibecodeError, VibecodeRecognizer
 
@@ -43,7 +43,7 @@ class Status(StrEnum):
 
 
 def _wav_content(call: Call, kind: str, root: Path) -> tuple[str, bool]:
-    if kind in ("mix", "fullmsg"):
+    if kind == "mix":
         left = ready_recording(call, "client", root)
         right = ready_recording(call, "staff", root)
         if left is not None and right is not None:
@@ -54,7 +54,12 @@ def _wav_content(call: Call, kind: str, root: Path) -> tuple[str, bool]:
             if stereo is not None:
                 return b64encode(stereo).decode("ascii"), True
 
-    path = ready_recording(call, "message" if kind == "message" else "mix", root)
+    audio_kind: AudioKind = (
+        "client" if kind in ("client", "fullmsg")
+        else "message" if kind == "message"
+        else "mix"
+    )
+    path = ready_recording(call, audio_kind, root)
     if path is None:
         raise SpeechKitError("Запись недоступна", retryable=True)
     try:
@@ -134,8 +139,8 @@ async def _poll(job: RecordingJob, call: Call, client: SpeechKit) -> None:
 
 
 def transcription_audio_kind(job: RecordingJob) -> str:
-    if job.audio_kind == "fullmsg" and job.transcript is None:
-        return "message"
+    if job.audio_kind == "fullmsg":
+        return "message" if job.transcript is None else "client"
     return job.audio_kind
 
 
