@@ -723,3 +723,107 @@ async def test_confirmed_number_in_question_reaches_knowledge_search(monkeypatch
     assert "Подтверждённый номер шкафа 25_125_2" in searches[0]["question"]
     assert question in searches[0]["question"]
     assert "555" not in searches[0]["question"]
+
+
+async def test_second_turn_reference_resolves_across_kind_mismatch_and_dotted_number(monkeypatch):
+    real_client = httpx.AsyncClient
+    spoken = iter((
+        "По шкафу 26.001 расскажи про автоматический режим АСУ",
+        "Да",
+        "По шкафу 26.001 какая защита?",
+    ))
+    match = {
+        "kind": "project", "cabinet_id": None, "cabinet_number": None,
+        "project_id": 184, "project_number": "26.001", "bitrix_deal_id": "4582",
+    }
+    stored_lookup = None
+
+    class Transaction:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def execute(_stmt):
+        return SimpleNamespace(one_or_none=lambda: (1, None))
+
+    async def scalar(stmt):
+        nonlocal stored_lookup
+        if "UPDATE calls" in str(stmt):
+            stored_lookup = stmt.compile().params["object_lookup"]
+            return 1
+        return stored_lookup
+
+    session = SimpleNamespace(
+        begin=lambda: Transaction(),
+        execute=AsyncMock(side_effect=execute),
+        scalar=AsyncMock(side_effect=scalar),
+    )
+    resolve_requests = []
+    answer_requests = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "stt.api.cloud.yandex.net":
+            return httpx.Response(200, json={"result": next(spoken)})
+        if request.url.path.endswith("/resolve-object"):
+            body = json.loads(request.content)
+            resolve_requests.append(body)
+            if body.get("kind") == "cabinet":
+                return httpx.Response(200, json={"status": "not_found", "match": None})
+            return httpx.Response(200, json={"status": "found", "match": match})
+        if request.url.path.endswith("/answer-question"):
+            answer_requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"status": "answered", "answer": _ANSWER})
+        assert request.url.host == "tts.api.cloud.yandex.net"
+        return httpx.Response(200, content=_PCM)
+
+    monkeypatch.setattr(
+        "app.api.call_objects.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: session)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_settings,
+        lambda: Settings(savtassist_api_secret="test-secret", speechkit_api_key="test-key"),
+    )
+    path = "/internal/telephony/voice-turn"
+    payload = {
+        "audio": base64.b64encode(_wav(_PCM)).decode(), "prepare_question": True,
+        "linkedid": "call-2",
+    }
+    async with real_client(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        # Turn 2 (stage="question"): caller names a project using the word "шкаф".
+        first = (
+            await api.post(path, headers=_HEADERS, json={**payload, "stage": "question"})
+        ).json()
+        assert first["status"] == "confirm_reference"
+        assert first["reference"] == {"number": "26_001", "kind": "cabinet"}
+
+        confirmed = (await api.post(path, headers=_HEADERS, json={
+            **payload, "stage": "confirm_reference",
+            "reference": first["reference"], "pending_question": first["question"],
+        })).json()
+        assert confirmed["status"] == "question_ready"
+        assert resolve_requests == [
+            {"number": "26_001", "kind": "cabinet"},
+            {"number": "26_001"},
+        ]
+
+        # Next question repeats the already-confirmed number — must not ask to confirm again.
+        repeat_ref = (
+            await api.post(path, headers=_HEADERS, json={**payload, "stage": "question"})
+        ).json()
+        assert repeat_ref["status"] == "question_ready"
+
+        answered = (await api.post(
+            "/internal/telephony/voice-answer",
+            headers={"X-Telephony-Secret": "test-secret"},
+            json={"question": repeat_ref["question"], "linkedid": "call-2"},
+        )).json()
+        assert answered["status"] == "answered"
+    assert answer_requests[0]["confirmed_object"] == {"kind": "project", "id": 184}
+    assert "Подтверждённый номер объекта 26.001" in answer_requests[0]["question"]

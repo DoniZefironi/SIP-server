@@ -113,15 +113,34 @@ async def resolve_call_object(
     return await _resolve_for_call(linkedid, request, client, session)
 
 
+def _canonical_number(number: str | None) -> str | None:
+    if not number:
+        return None
+    return re.sub(r"[._/\s-]+", "_", number.strip()).lower()
+
+
+def _same_reference_number(left: str, right: str | None) -> bool:
+    canonical_right = _canonical_number(right)
+    return canonical_right is not None and _canonical_number(left) == canonical_right
+
+
 async def _resolve_reference(
     request: ObjectLookupRequest, client: SavtAssist, *, spoken: bool = False,
 ) -> CallObjectLookup:
     result = await client.resolve_object(request)
+    if not spoken or result.status != "not_found":
+        return result
+    if request.kind is not None:
+        result = await client.resolve_object(ObjectLookupRequest(number=request.number, kind=None))
+        if result.status != "not_found":
+            return result
     number = request.number
-    if spoken and result.status == "not_found" and re.fullmatch(r"[0-9]{5}", number):
+    if re.fullmatch(r"[0-9]{5}", number):
         # Speech recognition can remove the pause between the year and serial number.
-        alternative = ObjectLookupRequest(number=f"{number[:2]}_{number[2:]}", kind=request.kind)
-        return await client.resolve_object(alternative)
+        split = f"{number[:2]}_{number[2:]}"
+        result = await client.resolve_object(ObjectLookupRequest(number=split, kind=request.kind))
+        if result.status == "not_found" and request.kind is not None:
+            result = await client.resolve_object(ObjectLookupRequest(number=split, kind=None))
     return result
 
 
@@ -232,7 +251,7 @@ async def _reference_turn(
         )
         return VoiceTurn(status=status), b""
 
-    if skips_reference(text):
+    if dialogue.stage in ("reference", "confirm_reference") and skips_reference(text):
         return VoiceTurn(status="ask_question"), b""
     reference = spoken_reference(text)
     pending = None
@@ -241,6 +260,19 @@ async def _reference_turn(
         if reference is not None:
             pending = QuestionRequest(question=text).question
     if reference is not None:
+        if dialogue.stage == "question" and dialogue.linkedid:
+            existing = await _confirmed_lookup(session, dialogue.linkedid)
+            if existing is not None and (
+                _same_reference_number(reference.number, existing.number)
+                or (
+                    existing.match is not None
+                    and (
+                        _same_reference_number(reference.number, existing.match.cabinet_number)
+                        or _same_reference_number(reference.number, existing.match.project_number)
+                    )
+                )
+            ):
+                return None
         return (
             VoiceTurn(status="confirm_reference", reference=reference, question=pending),
             await speech.synthesize(reference_confirmation(reference)),
@@ -280,7 +312,8 @@ async def _spoken_answer(
                 object_id, number = match.project_id, match.project_number
             mentioned = embedded_reference(question)
             if mentioned is None or (
-                mentioned.number in (lookup.number, number) and mentioned.kind == match.kind
+                _same_reference_number(mentioned.number, lookup.number)
+                or _same_reference_number(mentioned.number, number)
             ):
                 reference = ObjectLookupRequest(number=number or lookup.number, kind=match.kind)
                 if object_id is not None:
@@ -380,7 +413,7 @@ async def _process_audio(
             if prompt is not None:
                 return VoiceTurn(status="small_talk", prompt=prompt), b""
         if dialogue is not None and session is not None:
-            can_lookup = intent == "question" and dialogue.stage == "reference"
+            can_lookup = intent == "question" and dialogue.stage in ("reference", "question")
             can_confirm = dialogue.stage == "confirm_reference" and (
                 intent == "question" or confirms_reference(question)
             )

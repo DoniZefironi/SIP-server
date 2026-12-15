@@ -360,7 +360,10 @@ def question_with_history(
     ]
     if reference is not None and (follows_up or _OBJECT_TOPIC.search(words)):
         mentioned = embedded_reference(question)
-        if mentioned is None or mentioned.number == reference.number:
+        if mentioned is None or (
+            re.sub(r"[._/\s-]+", "_", mentioned.number)
+            == re.sub(r"[._/\s-]+", "_", reference.number)
+        ):
             kind = "шкафа" if reference.kind == "cabinet" else "объекта"
             context.insert(0, f"Подтверждённый номер {kind} {reference.number}.")
     current = f"Текущий вопрос: {question}"
