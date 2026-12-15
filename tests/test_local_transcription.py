@@ -83,10 +83,16 @@ async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, m
                 segment = SimpleNamespace(start=0, text="Ответ.", words=None)
             return iter([segment]), None
 
+    in_tx = False
+    tx_count = 0
+
     class Session:
-        async def get(self, model, call_id):
-            assert model is Call and call_id == 17
-            return call
+        async def get(self, model, call_id, *, with_for_update=False):
+            assert call_id == 17
+            if model is Call:
+                return call
+            assert model is RecordingJob and with_for_update is True
+            return job
 
     session = Session()
 
@@ -96,8 +102,22 @@ async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, m
 
     @asynccontextmanager
     async def begin():
-        yield session
+        nonlocal in_tx, tx_count
+        tx_count += 1
+        in_tx = True
+        try:
+            yield session
+        finally:
+            in_tx = False
 
+    original_transcribe = Model.transcribe
+
+    def checked_transcribe(self, *args, **kwargs):
+        assert not in_tx, "Whisper не должен работать внутри открытой транзакции БД"
+        assert job.transcription_status == Status.PROCESSING
+        return original_transcribe(self, *args, **kwargs)
+
+    monkeypatch.setattr(Model, "transcribe", checked_transcribe)
     monkeypatch.setattr(local_transcription, "SessionLocal", SimpleNamespace(begin=begin))
     monkeypatch.setattr(local_transcription, "_next_job", next_job)
     settings = Settings(
@@ -110,6 +130,7 @@ async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, m
     assert await local_transcription.transcribe_local_next(
         settings, LocalWhisper(Model(), normalize_audio=False)
     )
+    assert tx_count == 2
     assert job.transcription_status == Status.COMPLETED
     assert job.transcript == (
         "[00:00] Клиент: Первый вопрос.\n[00:02] Сотрудник: Ответ.\n[00:04] Клиент: Уточнение."
@@ -206,9 +227,12 @@ async def test_local_worker_transcribes_fullmsg_message_then_client_only(
             return iter([SimpleNamespace(start=0, text=text, words=None)]), None
 
     class Session:
-        async def get(self, model, call_id):
-            assert model is Call and call_id == 18
-            return call
+        async def get(self, model, call_id, *, with_for_update=False):
+            assert call_id == 18
+            if model is Call:
+                return call
+            assert model is RecordingJob and with_for_update is True
+            return job
 
     session = Session()
 

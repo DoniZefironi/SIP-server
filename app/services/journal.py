@@ -123,6 +123,8 @@ def apply_event(call: Call | None, message: Message, now: datetime) -> Call | No
             match message.get("UserEvent"):
                 case "SavtRecording":
                     call.recording = message.get("File")
+                    if source := message.get("Source"):
+                        call.recording_source = source[:16]
                     if message.get("Source") == "bot":
                         _mark_bot_started(call, now)
                 case "SavtRing":

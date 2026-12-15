@@ -146,3 +146,57 @@ async def test_department_routes_and_membership(monkeypatch, admin_session) -> N
                 assert station.routes == "7^+375291234569^queue^0^|-|-|-|-"
     finally:
         engine.dispose()
+
+
+async def test_department_bot_enabled_and_custom_department_ids(
+    monkeypatch, admin_session,
+) -> None:
+    def bitrix_response(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.split("/")[-1]
+        payload = json.loads(request.content)
+        if method == "batch.json":
+            assert payload["cmd"] == {
+                "department_101": "department.get?ID=101",
+                "department_202": "department.get?ID=202",
+            }
+            return httpx.Response(200, json={
+                "result": {"result": {
+                    "department_101": [{"ID": "101", "NAME": "Поддержка"}],
+                    "department_202": [{"ID": "202", "NAME": "Сервис"}],
+                }, "result_error": []},
+            })
+        assert payload["filter"] == {"ACTIVE": True, "UF_DEPARTMENT": [101, 202]}
+        return httpx.Response(200, json={"result": []})
+
+    station = Station()
+    routes = DepartmentRoutes(station)
+    monkeypatch.setattr(app.state, "department_routes", routes, raising=False)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(bitrix_response)) as bitrix_http,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as api,
+    ):
+        bitrix = Bitrix(bitrix_http, "https://example.test/rest/1/test-only")
+        directory = DepartmentDirectory(bitrix, department_ids=(101, 202))
+        monkeypatch.setattr(app.state, "department_directory", directory, raising=False)
+
+        saved_on = await api.put("/api/departments/101/settings", json={
+            "sector": 1, "primary_number": "+375291112233", "bot_enabled": True,
+        })
+        assert saved_on.status_code == 200
+        assert saved_on.json()["bot_enabled"] is True
+        assert station.routes == "101^+375291112233^queue^0^^1|-|-|-|-"
+
+        saved_off = await api.put("/api/departments/202/settings", json={
+            "sector": 2, "primary_number": "+375294445566", "bot_enabled": False,
+        })
+        assert saved_off.status_code == 200
+        assert saved_off.json()["bot_enabled"] is False
+        assert station.routes == "101^+375291112233^queue^0^^1|202^+375294445566^queue^0^^0|-|-|-"
+
+        parsed = await routes.read()
+        assert parsed[101].bot_enabled is True
+        assert parsed[202].bot_enabled is False
+
+        assert (await api.get("/api/departments/91")).status_code == 404

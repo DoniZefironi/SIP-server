@@ -141,25 +141,40 @@ async def test_routes_full_transcript_without_summary_and_keeps_all_parts(monkey
     call = Call(id=75, started_at=datetime.now(UTC))
     job = RecordingJob(
         call_id=call.id, transcription_status="completed", transcript=transcript,
-        summary_status="pending", summary=None,
+        summary_status="pending", summary=None, bitrix_routing_status="pending",
     )
     settings = CallOutputSettings(
         summary_enabled=False, bitrix_enabled=True, bitrix_content="transcript",
     )
+    in_tx = False
+    tx_count = 0
     session = SimpleNamespace(
         scalar=AsyncMock(return_value=settings),
         execute=AsyncMock(return_value=Mock(first=lambda: (job, call))),
+        get=AsyncMock(return_value=job),
         add_all=Mock(),
     )
 
     @asynccontextmanager
     async def begin():
-        yield session
+        nonlocal in_tx, tx_count
+        tx_count += 1
+        in_tx = True
+        try:
+            yield session
+        finally:
+            in_tx = False
 
     monkeypatch.setattr("app.services.bitrix_delivery.SessionLocal", SimpleNamespace(begin=begin))
     client = AsyncMock(spec=Bitrix)
-    client.find_deal.return_value = 55
+
+    async def find_deal(*args):
+        assert not in_tx, "Сетевой запрос в Bitrix24 не должен идти внутри транзакции БД"
+        return 55
+
+    client.find_deal.side_effect = find_deal
     assert await route_next(client, Settings())
+    assert tx_count == 2
     client.find_deal.assert_awaited_once_with(Settings().bitrix_deal_code_field, "26_127")
     assert job.bitrix_routing_status == "resolved"
     deliveries = session.add_all.call_args.args[0]

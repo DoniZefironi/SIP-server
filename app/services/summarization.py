@@ -24,6 +24,7 @@ from app.services.yandexgpt import YandexGpt
 log = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = 60
+_CLAIM_WINDOW = timedelta(seconds=90)
 _RETRY_DELAY = timedelta(seconds=15)
 _MAX_RETRIES = 5
 
@@ -48,8 +49,10 @@ def _fail_or_retry(job: RecordingJob, error: SummaryError) -> None:
 
 
 async def summarize_next(client: ChatSummary) -> bool:
+    # Захват задачи и сохранение результата в двух коротких транзакциях,
+    # чтобы не держать блокировки БД на время сетевого запроса к LLM.
     async with SessionLocal.begin() as session:
-        if not (await read_call_output_settings(session, lock=True)).summary_enabled:
+        if not (await read_call_output_settings(session)).summary_enabled:
             return False
         job = await session.scalar(
             select(RecordingJob)
@@ -70,22 +73,31 @@ async def summarize_next(client: ChatSummary) -> bool:
             job.summary_status = SummaryStatus.SKIPPED
             return True
 
-        try:
-            async with asyncio.timeout(_REQUEST_TIMEOUT):
-                summary = await client.summarize(transcript)
-        except TimeoutError:
-            _fail_or_retry(job, SummaryError(
-                f"Истекло время ожидания {client.provider}", retryable=True,
-            ))
+        call_id = job.call_id
+        job.summary_next_attempt_at = datetime.now(UTC) + _CLAIM_WINDOW
+
+    summary = None
+    error: SummaryError | None = None
+    try:
+        async with asyncio.timeout(_REQUEST_TIMEOUT):
+            summary = await client.summarize(transcript)
+    except TimeoutError:
+        error = SummaryError(f"Истекло время ожидания {client.provider}", retryable=True)
+    except SummaryError as exc:
+        error = exc
+
+    async with SessionLocal.begin() as session:
+        job = await session.get(RecordingJob, call_id, with_for_update=True)
+        if job is None or job.summary_status != SummaryStatus.PENDING:
             return True
-        except SummaryError as error:
+        if error is not None:
             _fail_or_retry(job, error)
             return True
-
+        assert summary is not None
         job.summary = summary.model_dump()
         job.summary_status = SummaryStatus.COMPLETED
         job.summary_error = None
-        return True
+    return True
 
 
 def _summary_client(settings: Settings, http: httpx.AsyncClient) -> ChatSummary | None:
@@ -122,7 +134,7 @@ def _summary_client(settings: Settings, http: httpx.AsyncClient) -> ChatSummary 
 
 
 async def run_summarization(settings: Settings) -> None:
-    async with httpx.AsyncClient(timeout=30) as http:
+    async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as http:
         client = _summary_client(settings, http)
         if client is None:
             return

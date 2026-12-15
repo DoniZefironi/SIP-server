@@ -11,7 +11,7 @@ from app.db.models import BitrixContact
 from app.db.session import get_session
 from app.main import app
 from app.services.bitrix import Bitrix, BitrixError
-from app.services.bitrix_contacts import _contact_values, _station_numbers
+from app.services.bitrix_contacts import _contact_values, _station_numbers, import_contacts
 
 
 async def test_contact_pages_advance_by_id_until_empty():
@@ -86,3 +86,32 @@ async def test_contact_listing_filters_phone_less_rows_before_count_and_paginati
     for query in (db.scalar.await_args_list[0].args[0], db.scalars.await_args.args[0]):
         sql = str(query.compile(compile_kwargs={"literal_binds": True}))
         assert "cardinality(bitrix_contacts.phones) > 0" in sql
+
+
+async def test_import_contacts_refuses_to_wipe_nonempty_directory_on_empty_response(
+    monkeypatch,
+) -> None:
+    class EmptyBitrix:
+        async def contact_pages(self):
+            if False:
+                yield []
+
+    existing_id: int | None = 17
+    db = SimpleNamespace(
+        scalar=AsyncMock(side_effect=lambda *args, **kwargs: existing_id),
+        execute=AsyncMock(),
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield db
+
+    monkeypatch.setattr("app.services.bitrix_contacts.SessionLocal", SimpleNamespace(begin=begin))
+
+    with pytest.raises(BitrixError):
+        await import_contacts(EmptyBitrix())
+    db.execute.assert_not_awaited()
+
+    existing_id = None
+    assert await import_contacts(EmptyBitrix()) == 0
+    db.execute.assert_not_awaited()

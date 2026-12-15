@@ -30,6 +30,7 @@ class DepartmentSettings(BaseModel):
     )
     busy_mode: BusyMode = BusyMode.QUEUE
     queue_wait_seconds: int | None = Field(default=None, ge=1, le=3600)
+    bot_enabled: bool | None = None
 
     @field_validator("primary_number")
     @classmethod
@@ -114,16 +115,17 @@ class DepartmentRoutes:
 def _format_routes(routes: dict[int, DepartmentSettings]) -> str:
     slots = dict.fromkeys(SECTORS, "-")
     for department_id, settings in routes.items():
-        # Asterisk читает поля 2–4. Порядок полей совпадает с CUT в extensions.conf.
-        slots[settings.sector] = "^".join(
-            (
-                str(department_id),
-                settings.primary_number,
-                settings.busy_mode.value,
-                str(settings.queue_wait_seconds or 0),
-                "~".join(settings.additional_numbers),
-            )
-        )
+        # Asterisk читает поля 1–4 и 6. Порядок полей совпадает с CUT в extensions.conf.
+        fields = [
+            str(department_id),
+            settings.primary_number,
+            settings.busy_mode.value,
+            str(settings.queue_wait_seconds or 0),
+            "~".join(settings.additional_numbers),
+        ]
+        if settings.bot_enabled is not None:
+            fields.append("1" if settings.bot_enabled else "0")
+        slots[settings.sector] = "^".join(fields)
     return "|".join(slots.values())
 
 
@@ -136,7 +138,14 @@ def _parse_routes(value: str) -> dict[int, DepartmentSettings]:
         if slot == "-":
             continue
         try:
-            raw_id, primary, mode, wait, additional = slot.split("^")
+            parts = slot.split("^")
+            if len(parts) not in (5, 6):
+                raise ValueError
+            raw_id, primary, mode, wait, additional = parts[:5]
+            raw_bot = parts[5] if len(parts) == 6 else ""
+            if raw_bot not in ("", "0", "1"):
+                raise ValueError
+            bot_enabled = None if raw_bot == "" else raw_bot == "1"
             department_id = positive_id(raw_id)
             if department_id is None or department_id in routes:
                 raise ValueError
@@ -146,6 +155,7 @@ def _parse_routes(value: str) -> dict[int, DepartmentSettings]:
                 busy_mode=BusyMode(mode),
                 queue_wait_seconds=int(wait) or None,
                 additional_numbers=additional.split("~") if additional else [],
+                bot_enabled=bot_enabled,
             )
         except ValueError:
             raise AmiError("Неверный формат маршрутов отделов в AstDB") from None

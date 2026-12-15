@@ -88,6 +88,9 @@ class AuthLoginLimit(Base):
 
 class BitrixContact(Base):
     __tablename__ = "bitrix_contacts"
+    __table_args__ = (
+        Index("ix_bitrix_contacts_phones_gin", "phones", postgresql_using="gin"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     name: Mapped[str] = mapped_column(Text)
@@ -155,7 +158,11 @@ class Call(Base):
 
     # Начало пути записи разговора: к нему добавляются .wav, -client.wav, -staff.wav.
     recording: Mapped[str | None] = mapped_column(String(512))
+    recording_source: Mapped[str | None] = mapped_column(String(16))
     message_file: Mapped[str | None] = mapped_column(String(512))
+    has_recording: Mapped[bool | None] = mapped_column(Boolean)
+    has_message: Mapped[bool | None] = mapped_column(Boolean)
+    recording_duration_seconds: Mapped[int | None] = mapped_column(Integer)
 
 
 class RecordingJob(Base):

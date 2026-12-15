@@ -4,6 +4,7 @@ import io
 import logging
 import subprocess
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -36,6 +37,7 @@ MODEL_CACHE = Path("/models")
 _TURN_PAUSE_SECONDS = 0.7
 _NORMALIZE_FILTER = "highpass=f=200,lowpass=f=3400,dynaudnorm=f=150:g=15:p=0.9:m=15"
 _NORMALIZE_TIMEOUT = 30.0
+_LOCAL_PROCESSING_TTL = timedelta(minutes=10)
 
 
 def _normalize_phone_audio(audio: bytes) -> bytes:
@@ -170,8 +172,8 @@ async def _open_model(
 
 
 async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> bool:
-    # Локальная работа не создаёт внешней операции. До её окончания держим блокировку строки.
-    # При остановке процесса PostgreSQL откатит транзакцию, следующий запуск увидит ту же задачу.
+    # Короткая транзакция на захват задачи: не держим лок БД на всё время работы Whisper.
+    # Если процесс упадёт посередине, задача освободится по TTL и будет взята повторно.
     async with SessionLocal.begin() as session:
         job = await _next_job(session)
         if job is None:
@@ -179,30 +181,40 @@ async def transcribe_local_next(settings: Settings, client: LocalWhisper) -> boo
         call = await session.get(Call, job.call_id)
         if call is None:
             return True
+        call_id = job.call_id
+        audio_kind = transcription_audio_kind(job)
+        staff_label = _staff_label(call)
+        bot_before_ms = _bot_before_ms(call)
         job.operation_id = None
-        job.transcription_status = Status.PENDING
-        started = perf_counter()
-        try:
-            paths = await asyncio.to_thread(
-                recording_paths,
-                call,
-                transcription_audio_kind(job),
-                settings.recordings_dir,
-            )
-            transcript = await recognize_tracks(
-                client,
-                paths,
-                staff_label=_staff_label(call),
-                bot_before_ms=_bot_before_ms(call),
-            )
-        except RecordingError as error:
+        job.transcription_status = Status.PROCESSING
+        job.next_attempt_at = datetime.now(UTC) + _LOCAL_PROCESSING_TTL
+
+    started = perf_counter()
+    error: RecordingError | None = None
+    transcript = ""
+    dialogue_channels = False
+    try:
+        paths = await asyncio.to_thread(recording_paths, call, audio_kind, settings.recordings_dir)
+        dialogue_channels = len(paths) == 2
+        transcript = await recognize_tracks(
+            client, paths, staff_label=staff_label, bot_before_ms=bot_before_ms,
+        )
+    except RecordingError as exc:
+        error = exc
+
+    async with SessionLocal.begin() as session:
+        job = await session.get(RecordingJob, call_id, with_for_update=True)
+        if job is None or job.transcription_status != Status.PROCESSING:
+            return True
+        if error is not None:
+            if error.retryable:
+                job.transcription_status = Status.PENDING
             _fail_or_retry(job, error)
             return True
-
-        job.dialogue_channels = len(paths) == 2
+        job.dialogue_channels = dialogue_channels
         complete_transcription(job, transcript)
-        log.info("Локально распознан звонок %s за %.1f с", job.call_id, perf_counter() - started)
-        return True
+        log.info("Локально распознан звонок %s за %.1f с", call_id, perf_counter() - started)
+    return True
 
 
 async def run_local_transcription(settings: Settings) -> None:

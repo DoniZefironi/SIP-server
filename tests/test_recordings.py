@@ -6,7 +6,7 @@ from pathlib import Path
 
 from app.db.models import Call, RecordingJob
 from app.services.journal import Outcome
-from app.services.recording_queue import _ready_jobs
+from app.services.recording_queue import _inspect_calls, _ready_jobs, is_afterhours_recording
 from app.services.recording_transcript import recording_paths
 from app.services.recordings import ready_recording
 from app.services.transcription import (
@@ -188,3 +188,31 @@ def test_bot_recordings_are_queued_even_when_a_human_did_not_answer(tmp_path: Pa
             "bitrix_routing_status": "pending",
         },
     ]
+
+
+def test_inspect_calls_caches_metadata_and_uses_recording_source(tmp_path: Path) -> None:
+    full = tmp_path / "call.wav"
+    client = tmp_path / "call-client.wav"
+    message = tmp_path / "message.wav"
+    write_wav(full, b"\x01\x02" * 8000)  # 1 second at 8kHz
+    write_wav(client, b"\x03\x04" * 8000)
+    write_wav(message, b"\x05\x06" * 4000)
+    call = Call(
+        id=10, outcome=Outcome.MESSAGE_AFTERHOURS,
+        ended_at=datetime(2026, 12, 15, 10, 0, tzinfo=UTC),
+        recording=str(full.with_suffix("")), recording_source="afterhours",
+        message_file=str(message),
+    )
+    assert is_afterhours_recording(call) is True
+
+    jobs, metadata = _inspect_calls([call], tmp_path)
+    assert jobs == [{"call_id": 10, "audio_kind": "fullmsg", "bitrix_routing_status": "pending"}]
+    assert metadata == [{
+        "call_id": 10,
+        "has_recording": True,
+        "has_message": True,
+        "recording_duration_seconds": 1,
+    }]
+
+    call.recording_source = "inbound"
+    assert is_afterhours_recording(call) is False

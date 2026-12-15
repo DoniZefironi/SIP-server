@@ -73,6 +73,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("TELEPHONY_BITRIX_TEST_CALL_ID", "TELEPHONY_PROCESS_CALL_ID"),
     )
     bitrix_directory_enabled: bool = False
+    bitrix_department_ids: tuple[int, ...] = (91, 69, 25, 27, 23)
     bitrix_contacts_enabled: bool = True
     bitrix_webhook_url: SecretStr = SecretStr("")
     bitrix_bot_id: PositiveInt | None = None

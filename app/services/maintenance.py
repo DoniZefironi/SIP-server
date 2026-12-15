@@ -6,10 +6,10 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import delete
+from sqlalchemy import delete, or_, update
 
 from app.config import Settings
-from app.db.models import CallEvent
+from app.db.models import Call, CallEvent
 from app.db.session import SessionLocal
 from app.services.auth import prune_auth
 
@@ -59,6 +59,20 @@ async def clean_events(retention_days: int) -> int:
         return result.rowcount or 0
 
 
+async def mark_expired_recordings(retention_days: int) -> int:
+    border = datetime.now(UTC) - timedelta(days=retention_days)
+    async with SessionLocal.begin() as session:
+        result = await session.execute(
+            update(Call)
+            .where(
+                Call.ended_at < border,
+                or_(Call.has_recording.is_(True), Call.has_message.is_(True)),
+            )
+            .values(has_recording=False, has_message=False)
+        )
+        return result.rowcount or 0
+
+
 async def run_maintenance(settings: Settings) -> None:
     while True:
         try:
@@ -66,6 +80,8 @@ async def run_maintenance(settings: Settings) -> None:
                 empty, expired = await asyncio.to_thread(
                     clean_recordings, settings.recordings_dir, settings.recordings_retention_days
                 )
+                if expired:
+                    await mark_expired_recordings(settings.recordings_retention_days)
                 if empty or expired:
                     log.info("Записи: удалено пустых %s, старше срока %s", empty, expired)
             else:

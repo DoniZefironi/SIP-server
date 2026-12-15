@@ -29,8 +29,8 @@ from app.services.call_history import (
 from app.services.journal import Direction, Outcome
 from app.services.phones import crm_phone_variants, normalize_phone
 from app.services.recording_queue import (
-    FULL_AFTERHOURS_RECORDING,
     is_abandoned_after_bot,
+    is_afterhours_recording,
     is_bot_only_recording,
 )
 from app.services.recordings import AudioKind, ready_recording, recording_info
@@ -145,17 +145,36 @@ _EMPLOYEE_NUMBER = re.compile(r"(?:PJSIP/)?(\+?[0-9]{1,15})(?:@[A-Za-z0-9_.-]+)?
 _LEGACY_STAFF_TURN = re.compile(r"(?m)^(\[\d+:\d{2}\]\s*)Сотрудник:")
 
 
-def _to_out(call: Call, voicemail_left: bool) -> CallOut:
+def _to_out(call: Call, voicemail_left: bool, *, probe_disk: bool = False) -> CallOut:
     settings = get_settings()
     sector = call.sector
     employee = call.initiated_by or call.answered_by
     match = _EMPLOYEE_NUMBER.fullmatch(employee) if employee else None
     number = match[1] if match else None
-    recording = recording_info(call, "mix", settings.recordings_dir)
+
+    if call.ended_at is None:
+        has_recording = False
+        has_message = False
+        recording_duration = None
+    elif not probe_disk and call.has_recording is not None and call.has_message is not None:
+        has_recording = call.has_recording
+        has_message = call.has_message
+        recording_duration = call.recording_duration_seconds
+    else:
+        recording = (
+            recording_info(call, "mix", settings.recordings_dir) if call.recording else None
+        )
+        has_recording = recording is not None
+        recording_duration = recording.duration_seconds if recording is not None else None
+        has_message = (
+            ready_recording(call, "message", settings.recordings_dir) is not None
+            if call.message_file else False
+        )
+
     talk_seconds = call.talk_seconds
     if talk_seconds is None and call.outcome == Outcome.BOT_ANSWERED and call.ended_at is not None:
         talk_seconds = (
-            recording.duration_seconds if recording is not None
+            recording_duration if recording_duration is not None
             else max(0, int((call.ended_at - call.started_at).total_seconds()))
         )
     return CallOut.model_validate(
@@ -166,8 +185,8 @@ def _to_out(call: Call, voicemail_left: bool) -> CallOut:
             "employee_name": settings.employee_names.get(employee) if employee else None,
             "employee_number": (normalize_phone(number) or number) if number else None,
             "talk_seconds": talk_seconds,
-            "has_recording": recording is not None,
-            "has_message": ready_recording(call, "message", settings.recordings_dir) is not None,
+            "has_recording": has_recording,
+            "has_message": has_message,
             "voicemail_left": voicemail_left,
         }
     )
@@ -266,7 +285,7 @@ async def get_call(
     if transcript and bot_only and call.answered_at is None:
         speaker = "Ася" if call.outcome == Outcome.BOT_ANSWERED else "Ася / АТС"
         transcript = _LEGACY_STAFF_TURN.sub(rf"\g<1>{speaker}:", transcript)
-    details = await run_in_threadpool(_to_out, call, voicemail_left)
+    details = await run_in_threadpool(lambda: _to_out(call, voicemail_left, probe_disk=True))
     lookup = CallObjectLookup.model_validate(call.object_lookup) if call.object_lookup else None
     deal_id = positive_id(lookup.match.bitrix_deal_id) if lookup and lookup.match else None
     bitrix: Bitrix | None = getattr(request.app.state, "bitrix", None)
@@ -395,12 +414,10 @@ async def retranscribe_voicemail(
     call_id: int, session: Annotated[AsyncSession, Depends(get_session)],
 ) -> None:
     async with session.begin():
-        row = (await session.execute(
-            select(Call, FULL_AFTERHOURS_RECORDING).where(Call.id == call_id)
-        )).one_or_none()
-        if row is None:
+        call = await session.get(Call, call_id)
+        if call is None:
             raise HTTPException(404, "Звонок не найден")
-        call, has_full = row
+        has_full = is_afterhours_recording(call)
         job = await session.get(RecordingJob, call_id, with_for_update=True)
         if job is not None and job.audio_kind == "fullmsg" and job.full_transcript is not None:
             return

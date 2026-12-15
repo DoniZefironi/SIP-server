@@ -154,7 +154,7 @@ async def test_retranscribe_voicemail_requires_client_track_and_repairs_missing_
     call = Call(
         id=7, direction="incoming", started_at=now, ended_at=now, sector_by_default=False,
         outcome=Outcome.MESSAGE_AFTERHOURS, recording=str(mix.with_suffix("")),
-        message_file=str(message),
+        recording_source="afterhours", message_file=str(message),
     )
     job = RecordingJob(
         call_id=7, audio_kind="fullmsg", transcription_status="completed",
@@ -501,3 +501,38 @@ async def test_manual_retry_endpoints_requeue_failed_jobs_and_deliveries(
             await api.post("/api/calls/55/retry-bitrix?include_uncertain=true", headers=headers)
         ).status_code == 204
         assert uncertain_delivery.status == "pending"
+
+
+async def test_calls_list_uses_cached_recording_metadata_without_reading_disk(
+    monkeypatch, admin_session,
+):
+    now = datetime(2026, 12, 15, tzinfo=UTC)
+    call = Call(
+        id=88, direction="incoming", started_at=now, ended_at=now, sector_by_default=False,
+        outcome=Outcome.BOT_ANSWERED, recording="/recordings/call-88",
+        has_recording=True, has_message=False, recording_duration_seconds=42,
+    )
+
+    def fail_disk(*args, **kwargs):
+        raise AssertionError("GET /api/calls не должен читать WAV с диска при заполненном кеше")
+
+    monkeypatch.setattr("app.api.calls.ready_recording", fail_disk)
+    monkeypatch.setattr("app.api.calls.recording_info", fail_disk)
+
+    async def db_session():
+        yield AsyncMock(
+            scalar=AsyncMock(return_value=1),
+            execute=AsyncMock(return_value=Mock(all=lambda: [(call, False)])),
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        resp = await api.get("/api/calls")
+
+    assert resp.status_code == 200
+    item = resp.json()["items"][0]
+    assert item["has_recording"] is True
+    assert item["has_message"] is False
+    assert item["talk_seconds"] == 42

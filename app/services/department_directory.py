@@ -37,9 +37,16 @@ class Directory:
 
 
 class DepartmentDirectory:
-    def __init__(self, bitrix: Bitrix, ttl: float = 60) -> None:
+    def __init__(
+        self,
+        bitrix: Bitrix,
+        ttl: float = 60,
+        *,
+        department_ids: tuple[int, ...] = TELEPHONY_DEPARTMENT_IDS,
+    ) -> None:
         self._bitrix = bitrix
         self._ttl = ttl
+        self.department_ids = tuple(dict.fromkeys(department_ids))
         self._lock = asyncio.Lock()
         self._directory: Directory | None = None
         self._expires_at = 0.0
@@ -48,11 +55,11 @@ class DepartmentDirectory:
         async with self._lock:
             if self._directory is not None and time.monotonic() < self._expires_at:
                 return self._directory
-            departments = await self._bitrix.departments(TELEPHONY_DEPARTMENT_IDS)
+            departments = await self._bitrix.departments(self.department_ids)
             users = await self._bitrix.directory_pages(
                 "user.get",
                 {
-                    "filter": {"ACTIVE": True, "UF_DEPARTMENT": list(TELEPHONY_DEPARTMENT_IDS)},
+                    "filter": {"ACTIVE": True, "UF_DEPARTMENT": list(self.department_ids)},
                     "select": [
                         "ID", "NAME", "LAST_NAME", "SECOND_NAME", "WORK_POSITION",
                         "PERSONAL_PHOTO", "UF_DEPARTMENT", "USER_TYPE",

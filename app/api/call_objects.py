@@ -77,7 +77,7 @@ async def _cloud_http(request: Request) -> AsyncIterator[httpx.AsyncClient]:
     if client is not None:
         yield client
     else:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=15) as client:
             yield client
 
 

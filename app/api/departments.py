@@ -72,8 +72,15 @@ def _routes(request: Request) -> DepartmentRoutes | None:
     return request.app.state.department_routes
 
 
+def _allowed_department_ids(request: Request) -> tuple[int, ...]:
+    service: DepartmentDirectory | None = request.app.state.department_directory
+    return service.department_ids if service is not None else TELEPHONY_DEPARTMENT_IDS
+
+
 async def _routing_state(
-    routes: DepartmentRoutes | None, session: AsyncSession
+    routes: DepartmentRoutes | None,
+    session: AsyncSession,
+    allowed_ids: tuple[int, ...],
 ) -> tuple[dict[int, DepartmentSettings] | None, dict[int, int] | None]:
     if routes is None:
         return None, None
@@ -81,7 +88,7 @@ async def _routing_state(
         settings = {
             department_id: route
             for department_id, route in (await routes.read()).items()
-            if department_id in TELEPHONY_DEPARTMENT_IDS
+            if department_id in allowed_ids
         }
     except _STATION_ERRORS as exc:
         log.warning("Маршруты отделов недоступны (%s)", type(exc).__name__)
@@ -123,7 +130,9 @@ def _item(
 @router.get("")
 async def departments(request: Request, session: Session) -> Departments:
     directory = await _directory(request)
-    settings, active = await _routing_state(_routes(request), session)
+    settings, active = await _routing_state(
+        _routes(request), session, _allowed_department_ids(request),
+    )
     ids = dict.fromkeys(directory.departments)
     ids.update(dict.fromkeys(settings or {}))
     return Departments(
@@ -137,10 +146,11 @@ async def departments(request: Request, session: Session) -> Departments:
 async def department(
     department_id: DepartmentId, request: Request, session: Session
 ) -> DepartmentDetail:
-    if department_id not in TELEPHONY_DEPARTMENT_IDS:
+    allowed_ids = _allowed_department_ids(request)
+    if department_id not in allowed_ids:
         raise HTTPException(404, "Отдел не найден")
     directory = await _directory(request)
-    settings, active = await _routing_state(_routes(request), session)
+    settings, active = await _routing_state(_routes(request), session, allowed_ids)
     if department_id not in directory.departments and department_id not in (settings or {}):
         raise HTTPException(404, "Отдел не найден")
     item = _item(department_id, directory, settings, active)
@@ -169,7 +179,7 @@ async def _save(
 async def save_settings(
     department_id: DepartmentId, settings: DepartmentSettings, request: Request
 ) -> DepartmentSettings:
-    if department_id not in TELEPHONY_DEPARTMENT_IDS or department_id not in (
+    if department_id not in _allowed_department_ids(request) or department_id not in (
         await _directory(request)
     ).departments:
         raise HTTPException(404, "Отдел не найден в Bitrix24")

@@ -281,7 +281,7 @@ async def _transcribe_cloud_next(settings: Settings, client: RecordingRecognizer
 
 async def run_transcription(settings: Settings) -> None:
     provider = settings.recording_transcription_provider
-    async with httpx.AsyncClient(timeout=30) as http:
+    async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as http:
         if provider in ("aiai", "vibecode"):
             try:
                 client = VibecodeRecognizer(http, settings) if provider == "vibecode" else (

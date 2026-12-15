@@ -84,7 +84,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             app.state.bitrix = Bitrix(bitrix_http, webhook)
             if settings.bitrix_directory_enabled:
-                app.state.department_directory = DepartmentDirectory(app.state.bitrix)
+                app.state.department_directory = DepartmentDirectory(
+                    app.state.bitrix, department_ids=settings.bitrix_department_ids,
+                )
             if settings.bitrix_contacts_enabled:
                 contact_import_task = asyncio.create_task(
                     run_contact_import(app.state.bitrix), name="bitrix-contacts",
@@ -113,7 +115,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         bitrix_task = asyncio.create_task(run_bitrix_delivery(settings), name="bitrix-delivery")
 
     app.state.voice_http = httpx.AsyncClient(
-        timeout=5, limits=httpx.Limits(keepalive_expiry=60)
+        timeout=15, limits=httpx.Limits(keepalive_expiry=60)
     )
     silero_task = None
     if settings.voice_tts_provider == "silero":

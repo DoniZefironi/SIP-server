@@ -56,6 +56,13 @@ async def import_contacts(bitrix: Bitrix) -> int:
 
     # Публикуем только полный справочник, сохраняя локальные метки при обновлении данных CRM.
     async with SessionLocal.begin() as db:
+        if not contacts:
+            has_existing = await db.scalar(select(BitrixContact.id).limit(1))
+            if has_existing is not None:
+                raise BitrixError(
+                    "Bitrix24 вернул пустой список контактов — очистка справочника отменена"
+                )
+            return 0
         for batch in batched(contacts, 500, strict=False):
             statement = insert(BitrixContact).values(batch)
             await db.execute(statement.on_conflict_do_update(
