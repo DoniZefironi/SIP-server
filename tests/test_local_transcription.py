@@ -51,9 +51,24 @@ async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, m
     )
 
     class Model:
-        def transcribe(self, stream, *, language, vad_filter, word_timestamps, vad_parameters):
+        def transcribe(
+            self,
+            stream,
+            *,
+            language,
+            beam_size,
+            condition_on_previous_text,
+            no_speech_threshold,
+            log_prob_threshold,
+            compression_ratio_threshold,
+            vad_filter,
+            word_timestamps,
+            vad_parameters,
+        ):
             assert language == "ru" and vad_filter is True
+            assert condition_on_previous_text is False and beam_size == 5
             assert word_timestamps is True and vad_parameters["min_silence_duration_ms"] == 500
+            assert vad_parameters["threshold"] == 0.35
             if stream.getvalue()[44] == 1:
                 words = [
                     SimpleNamespace(start=start, end=end, word=text)
@@ -92,7 +107,9 @@ async def test_local_worker_processes_call_outside_bitrix_test_scope(tmp_path, m
         recordings_dir=tmp_path,
     )
     assert settings.bitrix_test_call_id == 42
-    assert await local_transcription.transcribe_local_next(settings, LocalWhisper(Model()))
+    assert await local_transcription.transcribe_local_next(
+        settings, LocalWhisper(Model(), normalize_audio=False)
+    )
     assert job.transcription_status == Status.COMPLETED
     assert job.transcript == (
         "[00:00] Клиент: Первый вопрос.\n[00:02] Сотрудник: Ответ.\n[00:04] Клиент: Уточнение."
@@ -126,7 +143,12 @@ async def test_compare_models_reuses_same_tracks_without_saving_results(monkeypa
     )
 
     assert load.await_args_list == [
-        mock_call("small", vad_filter=False), mock_call("medium", vad_filter=False),
+        mock_call(
+            "small", vad_filter=False, vad_threshold=0.35, normalize_audio=True, beam_size=5,
+        ),
+        mock_call(
+            "medium", vad_filter=False, vad_threshold=0.35, normalize_audio=True, beam_size=5,
+        ),
     ]
     assert recognize.await_args_list == [
         mock_call(small, paths, staff_label="Сотрудник", bot_before_ms=None),
@@ -158,9 +180,26 @@ async def test_local_worker_transcribes_fullmsg_message_then_client_only(
     seen_markers = []
 
     class Model:
-        def transcribe(self, stream, *, language, vad_filter, word_timestamps, vad_parameters):
+        def transcribe(
+            self,
+            stream,
+            *,
+            language,
+            beam_size,
+            condition_on_previous_text,
+            no_speech_threshold,
+            log_prob_threshold,
+            compression_ratio_threshold,
+            vad_filter,
+            word_timestamps,
+            vad_parameters,
+        ):
             assert language == "ru" and vad_filter is True
-            assert word_timestamps is False and vad_parameters is None
+            assert condition_on_previous_text is False and beam_size == 5
+            assert word_timestamps is False
+            assert vad_parameters == {
+                "threshold": 0.35, "min_silence_duration_ms": 800, "speech_pad_ms": 250,
+            }
             marker = stream.getvalue()[44]
             seen_markers.append(marker)
             text = "Перезвоните." if marker == 4 else "Алло, есть кто? Перезвоните."
@@ -184,7 +223,7 @@ async def test_local_worker_transcribes_fullmsg_message_then_client_only(
     monkeypatch.setattr(local_transcription, "SessionLocal", SimpleNamespace(begin=begin))
     monkeypatch.setattr(local_transcription, "_next_job", next_job)
     settings = Settings(_env_file=None, transcription_provider="local", recordings_dir=tmp_path)
-    whisper = LocalWhisper(Model())
+    whisper = LocalWhisper(Model(), normalize_audio=False)
 
     assert await local_transcription.transcribe_local_next(settings, whisper)
     assert job.transcription_status == Status.PENDING
@@ -198,3 +237,19 @@ async def test_local_worker_transcribes_fullmsg_message_then_client_only(
     assert job.full_transcript == "Алло, есть кто? Перезвоните."
     assert job.dialogue_channels is False
     assert seen_markers == [4, 1]
+
+
+def test_normalize_phone_audio_falls_back_cleanly_when_ffmpeg_unavailable(monkeypatch) -> None:
+    raw = mono_wav(b"\x01\x00" * 160)
+    monkeypatch.setattr(
+        local_transcription.subprocess, "run", Mock(side_effect=FileNotFoundError),
+    )
+    assert local_transcription._normalize_phone_audio(raw) == raw
+
+    normalized = mono_wav(b"\x05\x00" * 160)
+    monkeypatch.setattr(
+        local_transcription.subprocess,
+        "run",
+        Mock(return_value=SimpleNamespace(returncode=0, stdout=normalized)),
+    )
+    assert local_transcription._normalize_phone_audio(raw) == normalized

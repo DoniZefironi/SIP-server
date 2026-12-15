@@ -366,3 +366,138 @@ def test_number_search_matches_partial_formatted_and_original_numbers():
                 assert result == expected, query
     finally:
         engine.dispose()
+
+
+def test_text_search_matches_transcripts_summaries_and_object_lookup():
+    from sqlalchemy import JSON
+
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            Call.__table__.create(connection)
+            # SQLite не поддерживает JSONB напрямую — пересоздаём summary как JSON для теста.
+            summary_col = RecordingJob.__table__.c.summary
+            original_type = summary_col.type
+            summary_col.type = JSON()
+            try:
+                RecordingJob.__table__.create(connection)
+            finally:
+                summary_col.type = original_type
+            now = datetime(2026, 12, 15, tzinfo=UTC)
+            connection.execute(Call.__table__.insert(), [
+                {
+                    "id": 1, "linkedid": "1", "started_at": now,
+                    "object_lookup": {"status": "found", "number": "26_001"},
+                },
+                {"id": 2, "linkedid": "2", "started_at": now, "object_lookup": None},
+                {"id": 3, "linkedid": "3", "started_at": now, "object_lookup": None},
+            ])
+            connection.execute(RecordingJob.__table__.insert(), [
+                {
+                    "call_id": 1, "audio_kind": "mix",
+                    "transcript": "[00:01] Клиент: Ошибка Е36 на насосе.",
+                    "full_transcript": None,
+                    "summary": {"topic": "Поломка насоса"},
+                },
+                {
+                    "call_id": 2, "audio_kind": "fullmsg",
+                    "transcript": "Перезвоните пожалуйста.",
+                    "full_transcript": "Срочно нужен паспорт шкафа. Перезвоните пожалуйста.",
+                    "summary": {"topic": "Просьба перезвонить"},
+                },
+                {
+                    "call_id": 3, "audio_kind": "mix",
+                    "transcript": "Оплата счёта по бухгалтерии.",
+                    "full_transcript": None,
+                    "summary": {"topic": "Счёт"},
+                },
+            ])
+            for query, expected in (
+                ("насос", [1]),
+                ("26_001 насос", [1]),
+                ("паспорт", [2]),
+                ("бухгалтерии", [3]),
+                ("%", []),
+                ("   ", [1, 2, 3]),
+            ):
+                result = connection.scalars(
+                    select(Call.id).where(*history_conditions(q=query)).order_by(Call.id)
+                ).all()
+                assert result == expected, query
+    finally:
+        engine.dispose()
+
+
+async def test_manual_retry_endpoints_requeue_failed_jobs_and_deliveries(
+    monkeypatch, admin_session,
+):
+    job = RecordingJob(
+        call_id=55,
+        audio_kind="mix",
+        transcription_status="failed",
+        last_error="timeout",
+        retry_count=5,
+        transcript="Текст разговора.",
+        summary_status="failed",
+        summary_error="HTTP 502",
+        summary_retry_count=5,
+        bitrix_routing_status="failed",
+        bitrix_route_attempts=5,
+    )
+    failed_delivery = BitrixDelivery(
+        call_id=55, destination="chat", target_id=10, part=1, parts=1,
+        status="failed", attempts=5, last_error="HTTP 500",
+    )
+    uncertain_delivery = BitrixDelivery(
+        call_id=55, destination="deal", target_id=20, part=1, parts=1,
+        status="uncertain", attempts=5, last_error="timeout",
+    )
+
+    class Transaction:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    def select_deliveries(stmt):
+        text = str(stmt.compile(compile_kwargs={"literal_binds": True}))
+        if "uncertain" in text:
+            return Mock(all=lambda: [failed_delivery, uncertain_delivery])
+        return Mock(all=lambda: [failed_delivery])
+
+    async def db_session():
+        yield AsyncMock(
+            begin=Mock(return_value=Transaction()),
+            get=AsyncMock(return_value=job),
+            scalars=AsyncMock(side_effect=select_deliveries),
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    headers = {"X-SAVT-CSRF": "1"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        # 1. Retry transcription
+        resp = await api.post("/api/calls/55/retry-transcription", headers=headers)
+        assert resp.status_code == 204
+        assert job.transcription_status == "pending"
+        assert job.retry_count == 0 and job.last_error is None
+
+        # 2. Retry summary fails while transcription is pending, succeeds once completed
+        assert (await api.post("/api/calls/55/retry-summary", headers=headers)).status_code == 409
+        job.transcription_status = "completed"
+        assert (await api.post("/api/calls/55/retry-summary", headers=headers)).status_code == 204
+        assert job.summary_status == "pending" and job.summary_retry_count == 0
+
+        # 3. Retry Bitrix (default skips uncertain)
+        assert (await api.post("/api/calls/55/retry-bitrix", headers=headers)).status_code == 204
+        assert job.bitrix_routing_status == "pending"
+        assert failed_delivery.status == "pending"
+        assert uncertain_delivery.status == "uncertain"
+
+        # 4. Retry Bitrix with include_uncertain=true requeues uncertain too
+        assert (
+            await api.post("/api/calls/55/retry-bitrix?include_uncertain=true", headers=headers)
+        ).status_code == 204
+        assert uncertain_delivery.status == "pending"

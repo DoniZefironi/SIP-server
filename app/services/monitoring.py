@@ -1,0 +1,327 @@
+"""Мониторинг состояния станции (AMI, SIP-транки), воркеров, диска и очередей."""
+
+import asyncio
+import logging
+import re
+import shutil
+from pathlib import Path
+from typing import Literal
+
+import httpx
+from fastapi import FastAPI
+from pydantic import BaseModel
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ami.client import AmiClient, AmiError
+from app.config import Settings
+from app.db.models import BitrixDelivery, RecordingJob
+from app.db.session import SessionLocal, database_is_up
+
+log = logging.getLogger(__name__)
+_TELEGRAM_API = "https://api.telegram.org"
+_TELEGRAM_TOKEN = re.compile(r"^[0-9]+:[A-Za-z0-9_-]{20,}$")
+_TELEGRAM_CHAT_ID = re.compile(r"^-?[0-9]{1,20}$")
+
+type ComponentState = Literal["ok", "degraded", "down", "disabled", "unknown"]
+type WorkerState = Literal["running", "stopped", "failed"]
+
+
+class SipTrunkStatus(BaseModel):
+    name: str
+    status: str
+    server_uri: str | None = None
+
+
+class DiskStatus(BaseModel):
+    path: str
+    available: bool
+    total_bytes: int | None = None
+    free_bytes: int | None = None
+    used_percent: float | None = None
+
+
+class QueueHealth(BaseModel):
+    transcription_pending: int = 0
+    transcription_failed: int = 0
+    summary_failed: int = 0
+    bitrix_failed: int = 0
+    bitrix_uncertain: int = 0
+
+
+class SystemStatus(BaseModel):
+    status: Literal["ok", "degraded"]
+    db: Literal["ok", "down"]
+    ami: Literal["connected", "disconnected", "disabled"]
+    sip_trunks_status: Literal["ok", "degraded", "unknown"]
+    sip_trunks: list[SipTrunkStatus]
+    workers: dict[str, WorkerState]
+    disk: DiskStatus
+    queues: QueueHealth | None
+
+
+async def fetch_sip_trunks(
+    ami: AmiClient | None,
+) -> tuple[Literal["ok", "degraded", "unknown"], list[SipTrunkStatus]]:
+    if ami is None or not ami.connected:
+        return "unknown", []
+    try:
+        reply, events = await ami.list_action({"Action": "PJSIPShowRegistrationsOutbound"})
+    except (AmiError, TimeoutError, OSError):
+        return "unknown", []
+    if reply.get("Response") != "Success":
+        if "no objects found" in reply.get("Message", "").lower():
+            return "ok", []
+        return "unknown", []
+
+    trunks: list[SipTrunkStatus] = []
+    for event in events:
+        if event.get("Event") != "OutboundRegistrationDetail":
+            continue
+        name = event.get("ObjectName") or event.get("Endpoint") or "unknown"
+        status = event.get("Status") or "Unknown"
+        server_uri = event.get("ServerUri") or None
+        trunks.append(SipTrunkStatus(name=name, status=status, server_uri=server_uri))
+    trunks.sort(key=lambda item: item.name)
+    state: Literal["ok", "degraded"] = (
+        "degraded" if any(item.status.lower() != "registered" for item in trunks) else "ok"
+    )
+    return state, trunks
+
+
+def recordings_disk_status(path: Path) -> DiskStatus:
+    try:
+        if not path.is_dir():
+            return DiskStatus(path=str(path), available=False)
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return DiskStatus(path=str(path), available=False)
+    used_percent = round(usage.used / usage.total * 100, 1) if usage.total > 0 else 0.0
+    return DiskStatus(
+        path=str(path),
+        available=True,
+        total_bytes=usage.total,
+        free_bytes=usage.free,
+        used_percent=used_percent,
+    )
+
+
+def worker_statuses(tasks: dict[str, asyncio.Task[None]]) -> dict[str, WorkerState]:
+    statuses: dict[str, WorkerState] = {}
+    for name, task in sorted(tasks.items()):
+        if not task.done():
+            statuses[name] = "running"
+        elif task.cancelled():
+            statuses[name] = "stopped"
+        elif task.exception() is not None:
+            statuses[name] = "failed"
+        else:
+            statuses[name] = "stopped"
+    return statuses
+
+
+async def queue_health(session: AsyncSession) -> QueueHealth:
+    jobs_row = (await session.execute(
+        select(
+            func.count().filter(
+                RecordingJob.transcription_status.in_(("pending", "submitting", "processing"))
+            ).label("transcription_pending"),
+            func.count().filter(RecordingJob.transcription_status == "failed").label(
+                "transcription_failed"
+            ),
+            func.count().filter(RecordingJob.summary_status == "failed").label("summary_failed"),
+        )
+    )).one()
+    deliveries_row = (await session.execute(
+        select(
+            func.count().filter(BitrixDelivery.status == "failed").label("bitrix_failed"),
+            func.count().filter(BitrixDelivery.status == "uncertain").label("bitrix_uncertain"),
+        )
+    )).one()
+    return QueueHealth(
+        transcription_pending=jobs_row.transcription_pending,
+        transcription_failed=jobs_row.transcription_failed,
+        summary_failed=jobs_row.summary_failed,
+        bitrix_failed=deliveries_row.bitrix_failed,
+        bitrix_uncertain=deliveries_row.bitrix_uncertain,
+    )
+
+
+async def collect_system_status(
+    app: FastAPI, settings: Settings, session: AsyncSession | None = None,
+) -> SystemStatus:
+    db_ok = await database_is_up()
+    ami_client: AmiClient | None = getattr(app.state, "ami", None)
+    if ami_client is None:
+        ami_state: Literal["connected", "disconnected", "disabled"] = "disabled"
+    else:
+        ami_state = "connected" if ami_client.connected else "disconnected"
+
+    trunks_state, trunks = await fetch_sip_trunks(ami_client)
+    tasks: dict[str, asyncio.Task[None]] = getattr(app.state, "tasks", {})
+    workers = worker_statuses(tasks)
+    disk = await asyncio.to_thread(recordings_disk_status, settings.recordings_dir)
+
+    queues: QueueHealth | None = None
+    if db_ok:
+        try:
+            if session is not None:
+                queues = await queue_health(session)
+            else:
+                async with SessionLocal() as owned:
+                    queues = await queue_health(owned)
+        except Exception:
+            log.warning("Не удалось собрать статистику очередей")
+
+    degraded = (
+        not db_ok
+        or ami_state == "disconnected"
+        or trunks_state == "degraded"
+        or any(state == "failed" for state in workers.values())
+        or (
+            disk.available
+            and disk.used_percent is not None
+            and disk.used_percent >= settings.disk_alert_threshold_percent
+        )
+    )
+    return SystemStatus(
+        status="degraded" if degraded else "ok",
+        db="ok" if db_ok else "down",
+        ami=ami_state,
+        sip_trunks_status=trunks_state,
+        sip_trunks=trunks,
+        workers=workers,
+        disk=disk,
+        queues=queues,
+    )
+
+
+class AlertTracker:
+    """Формирует уведомления только при смене состояния проблем, без спама."""
+
+    def __init__(self, disk_threshold: float) -> None:
+        self._disk_threshold = disk_threshold
+        self._active: dict[str, str] = {}
+        self._ami_down_streak = 0
+        self._last_bitrix_issues: tuple[int, int] | None = None
+
+    def evaluate(self, snapshot: SystemStatus) -> list[str]:
+        current: dict[str, str] = {}
+        if snapshot.ami == "disconnected":
+            self._ami_down_streak += 1
+            if self._ami_down_streak >= 2:
+                current["ami"] = "Потеряна связь с Asterisk (AMI)."
+        else:
+            self._ami_down_streak = 0
+
+        if snapshot.db == "down":
+            current["db"] = "База данных PostgreSQL недоступна."
+
+        unregistered = [
+            f"{trunk.name}: {trunk.status}"
+            for trunk in snapshot.sip_trunks
+            if trunk.status.lower() != "registered"
+        ]
+        if unregistered:
+            current["sip_trunks"] = (
+                "Проблема регистрации SIP-транка: " + ", ".join(unregistered)
+            )
+
+        failed_workers = [name for name, state in snapshot.workers.items() if state == "failed"]
+        if failed_workers:
+            current["workers"] = (
+                "Остановились фоновые воркеры: " + ", ".join(sorted(failed_workers))
+            )
+
+        if (
+            snapshot.disk.available
+            and snapshot.disk.used_percent is not None
+            and snapshot.disk.used_percent >= self._disk_threshold
+        ):
+            free_gb = (snapshot.disk.free_bytes or 0) / (1024**3)
+            current["disk"] = (
+                f"Диск записей {snapshot.disk.path} заполнен на {snapshot.disk.used_percent:.1f}% "
+                f"(свободно {free_gb:.1f} ГБ)."
+            )
+
+        messages: list[str] = []
+        for key, text in current.items():
+            if self._active.get(key) != text:
+                messages.append(f"SAVT Телефония — предупреждение: {text}")
+        for key in list(self._active):
+            if key not in current:
+                messages.append(f"SAVT Телефония — восстановлено ({key}).")
+        self._active = current
+
+        if snapshot.queues is not None:
+            issues = (snapshot.queues.bitrix_failed, snapshot.queues.bitrix_uncertain)
+            if self._last_bitrix_issues is not None:
+                prev_failed, prev_uncertain = self._last_bitrix_issues
+                if issues[0] > prev_failed or issues[1] > prev_uncertain:
+                    messages.append(
+                        "SAVT Телефония — новые сбои доставки Bitrix24: "
+                        f"ошибок {issues[0]}, неопределённых {issues[1]}."
+                    )
+            self._last_bitrix_issues = issues
+
+        return messages
+
+
+class TelegramAlertError(Exception):
+    pass
+
+
+class TelegramNotifier:
+    def __init__(self, http: httpx.AsyncClient, token: str, chat_id: str) -> None:
+        token = token.strip()
+        chat_id = chat_id.strip()
+        if not _TELEGRAM_TOKEN.fullmatch(token):
+            raise ValueError("Некорректный токен Telegram-бота")
+        if not _TELEGRAM_CHAT_ID.fullmatch(chat_id):
+            raise ValueError("Некорректный chat_id для уведомлений Telegram")
+        self._http = http
+        self._url = f"{_TELEGRAM_API}/bot{token}/sendMessage"
+        self._chat_id = chat_id
+
+    async def send(self, text: str) -> None:
+        try:
+            response = await self._http.post(
+                self._url,
+                json={
+                    "chat_id": self._chat_id,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                },
+            )
+        except httpx.RequestError:
+            raise TelegramAlertError("Не удалось подключиться к Telegram") from None
+        if not response.is_success:
+            raise TelegramAlertError(f"Telegram вернул HTTP {response.status_code}")
+
+
+async def run_monitoring(app: FastAPI, settings: Settings) -> None:
+    token = settings.telegram_bot_token.get_secret_value().strip()
+    chat_id = settings.telegram_alert_chat_id.strip()
+    if not token or not chat_id:
+        return
+    # Токен Telegram-бота содержится в URL, который httpx логирует на уровне INFO.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    tracker = AlertTracker(settings.disk_alert_threshold_percent)
+    async with httpx.AsyncClient(timeout=15) as http:
+        try:
+            notifier = TelegramNotifier(http, token, chat_id)
+        except ValueError as error:
+            log.error("Мониторинг Telegram: %s", error)
+            return
+        log.info("Мониторинг телефонии запущен (уведомления в Telegram, чат %s)", chat_id)
+        while True:
+            try:
+                snapshot = await collect_system_status(app, settings)
+                for text in tracker.evaluate(snapshot):
+                    try:
+                        await notifier.send(text)
+                    except TelegramAlertError as error:
+                        log.warning("Не удалось отправить уведомление в Telegram (%s)", error)
+            except Exception as error:
+                log.error("Ошибка фонового мониторинга (%s)", type(error).__name__)
+            await asyncio.sleep(settings.monitoring_interval)

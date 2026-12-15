@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     speechkit_api_key: SecretStr = SecretStr("")
     transcription_provider: TranscriptionProvider | None = None
     local_stt_model: str = "small"
+    local_stt_vad_enabled: bool = True
+    local_stt_vad_threshold: float = Field(default=0.35, ge=0.05, le=0.95)
+    local_stt_normalize_audio: bool = True
+    local_stt_beam_size: int = Field(default=5, ge=1, le=10)
     summary_provider: Literal["yandex", "aiai", "vibecode"] = "yandex"
     yandexgpt_enabled: bool = False
     yandexgpt_folder_id: str = ""
@@ -77,6 +81,11 @@ class Settings(BaseSettings):
     bitrix_deal_code_field: str = "UF_CRM_1730705809359"
     bitrix_sector_recipients: dict[int, int] = {}
     bitrix_default_recipient: int | None = None
+    monitoring_enabled: bool = True
+    monitoring_interval: float = Field(default=120.0, ge=10.0)
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_alert_chat_id: str = ""
+    disk_alert_threshold_percent: float = Field(default=85.0, ge=50.0, le=99.0)
     savtassist_base_url: str = "https://helper.savt.by"
     savtassist_api_secret: SecretStr = SecretStr("")
     sector_names: dict[int, str] = {

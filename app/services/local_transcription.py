@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import io
 import logging
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from time import perf_counter
@@ -33,7 +34,29 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 MODEL_CACHE = Path("/models")
 _TURN_PAUSE_SECONDS = 0.7
-_DIALOGUE_VAD_PARAMETERS = {"min_silence_duration_ms": 500, "speech_pad_ms": 160}
+_NORMALIZE_FILTER = "highpass=f=200,lowpass=f=3400,dynaudnorm=f=150:g=15:p=0.9:m=15"
+_NORMALIZE_TIMEOUT = 30.0
+
+
+def _normalize_phone_audio(audio: bytes) -> bytes:
+    """Выровнять тихую телефонную речь (например, приглушённую эхоподавлением)."""
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
+                "-i", "pipe:0", "-vn", "-af", _NORMALIZE_FILTER,
+                "-f", "wav", "-ac", "1", "-ar", "8000", "-c:a", "pcm_s16le", "pipe:1",
+            ],
+            input=audio,
+            capture_output=True,
+            timeout=_NORMALIZE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return audio
+    if result.returncode != 0 or len(result.stdout) <= 44 or result.stdout[:4] != b"RIFF":
+        return audio
+    return result.stdout
 
 
 def _segment_phrases(segment: "Segment") -> Iterator[Phrase]:
@@ -54,17 +77,41 @@ def _segment_phrases(segment: "Segment") -> Iterator[Phrase]:
 
 
 class LocalWhisper:
-    def __init__(self, model: "WhisperModel", *, vad_filter: bool = True) -> None:
+    def __init__(
+        self,
+        model: "WhisperModel",
+        *,
+        vad_filter: bool = True,
+        vad_threshold: float = 0.35,
+        normalize_audio: bool = True,
+        beam_size: int = 5,
+    ) -> None:
         self._model = model
         self._vad_filter = vad_filter
+        self._vad_threshold = vad_threshold
+        self._normalize_audio = normalize_audio
+        self._beam_size = beam_size
 
     def _recognize(self, audio: bytes, with_phrases: bool) -> list[Phrase]:
+        prepared = _normalize_phone_audio(audio) if self._normalize_audio else audio
+        vad_parameters = None
+        if self._vad_filter:
+            vad_parameters = {
+                "threshold": self._vad_threshold,
+                "min_silence_duration_ms": 500 if with_phrases else 800,
+                "speech_pad_ms": 160 if with_phrases else 250,
+            }
         segments, _ = self._model.transcribe(
-            io.BytesIO(audio),
+            io.BytesIO(prepared),
             language="ru",
+            beam_size=self._beam_size,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
+            compression_ratio_threshold=2.2,
             vad_filter=self._vad_filter,
             word_timestamps=with_phrases,
-            vad_parameters=_DIALOGUE_VAD_PARAMETERS if self._vad_filter and with_phrases else None,
+            vad_parameters=vad_parameters,
         )
         return [
             phrase for segment in segments for phrase in _segment_phrases(segment) if phrase.text
@@ -99,10 +146,21 @@ def _load_model(model_name: str) -> "WhisperModel":
     )
 
 
-async def _open_model(model_name: str, *, vad_filter: bool = True) -> LocalWhisper:
+async def _open_model(
+    model_name: str,
+    *,
+    vad_filter: bool = True,
+    vad_threshold: float = 0.35,
+    normalize_audio: bool = True,
+    beam_size: int = 5,
+) -> LocalWhisper:
     try:
         return LocalWhisper(
-            await asyncio.to_thread(_load_model, model_name), vad_filter=vad_filter,
+            await asyncio.to_thread(_load_model, model_name),
+            vad_filter=vad_filter,
+            vad_threshold=vad_threshold,
+            normalize_audio=normalize_audio,
+            beam_size=beam_size,
         )
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         raise SystemExit(
@@ -152,10 +210,19 @@ async def run_local_transcription(settings: Settings) -> None:
         raise SystemExit(
             "Для локального распознавания задайте TELEPHONY_TRANSCRIPTION_PROVIDER=local"
         )
-    client = await _open_model(settings.local_stt_model)
-    log.info(
-        "Локальное распознавание: модель %s, вся очередь",
+    client = await _open_model(
         settings.local_stt_model,
+        vad_filter=settings.local_stt_vad_enabled,
+        vad_threshold=settings.local_stt_vad_threshold,
+        normalize_audio=settings.local_stt_normalize_audio,
+        beam_size=settings.local_stt_beam_size,
+    )
+    log.info(
+        "Локальное распознавание: модель %s, VAD=%s (порог %.2f), нормализация=%s",
+        settings.local_stt_model,
+        settings.local_stt_vad_enabled,
+        settings.local_stt_vad_threshold,
+        settings.local_stt_normalize_audio,
     )
     try:
         while True:
@@ -170,9 +237,17 @@ async def run_local_transcription(settings: Settings) -> None:
 
 
 async def compare_local_transcription(
-    settings: Settings, call_id: int, models: list[str], *, vad_filter: bool,
+    settings: Settings,
+    call_id: int,
+    models: list[str],
+    *,
+    vad_filter: bool,
+    normalize_audio: bool | None = None,
 ) -> None:
     """Проверить распознавание одной записи, не меняя сохранённые результаты."""
+    use_normalize = (
+        settings.local_stt_normalize_audio if normalize_audio is None else normalize_audio
+    )
     try:
         async with SessionLocal() as session:
             job = await session.get(RecordingJob, call_id)
@@ -187,14 +262,21 @@ async def compare_local_transcription(
 
         print(f"Звонок {call_id}. Дорожек для распознавания: {len(paths)}", flush=True)
         for model in dict.fromkeys(models):
-            client = await _open_model(model, vad_filter=vad_filter)
+            client = await _open_model(
+                model,
+                vad_filter=vad_filter,
+                vad_threshold=settings.local_stt_vad_threshold,
+                normalize_audio=use_normalize,
+                beam_size=settings.local_stt_beam_size,
+            )
             started = perf_counter()
             transcript = await recognize_tracks(
                 client, paths, staff_label=staff_label, bot_before_ms=bot_before_ms,
             )
             del client
             vad = "с VAD" if vad_filter else "без VAD"
-            print(f"\n{model} · {vad} · {perf_counter() - started:.1f} с", flush=True)
+            norm = "с норм." if use_normalize else "без норм."
+            print(f"\n{model} · {vad} · {norm} · {perf_counter() - started:.1f} с", flush=True)
             print(transcript or "Речь не распознана", flush=True)
     except RecordingError as error:
         raise SystemExit(str(error)) from None
@@ -212,6 +294,7 @@ def main() -> None:
     compare.add_argument("call_id", type=int)
     compare.add_argument("--models", nargs="+")
     compare.add_argument("--without-vad", action="store_true")
+    compare.add_argument("--without-normalize", action="store_true")
     args = parser.parse_args()
     settings = get_settings()
     logging.basicConfig(level=settings.log_level.upper())
@@ -223,8 +306,11 @@ def main() -> None:
         log.info("Модель %s подготовлена", model)
     elif args.command == "compare":
         asyncio.run(compare_local_transcription(
-            settings, args.call_id, args.models or [settings.local_stt_model, "medium"],
+            settings,
+            args.call_id,
+            args.models or [settings.local_stt_model, "medium"],
             vad_filter=not args.without_vad,
+            normalize_audio=False if args.without_normalize else None,
         ))
     else:
         asyncio.run(run_local_transcription(settings))

@@ -13,7 +13,17 @@ from fastapi.responses import JSONResponse
 from app.ami.astdb import AstDB
 from app.ami.client import AmiClient
 from app.ami.events import store_event
-from app.api import auth, call_objects, calls, contacts, departments, events, health, statistics
+from app.api import (
+    auth,
+    call_objects,
+    calls,
+    contacts,
+    departments,
+    events,
+    health,
+    statistics,
+    system,
+)
 from app.api import settings as station_api
 from app.config import get_settings
 from app.db.session import engine
@@ -24,6 +34,7 @@ from app.services.department_directory import DepartmentDirectory
 from app.services.department_routes import DepartmentRoutes
 from app.services.local_synthesis import SileroVoice
 from app.services.maintenance import run_maintenance
+from app.services.monitoring import run_monitoring
 from app.services.recording_queue import run_recording_queue
 from app.services.summarization import run_summarization
 from app.services.telephony_settings import StationSettings
@@ -108,10 +119,35 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.voice_tts_provider == "silero":
         voice = SileroVoice(settings.silero_model_path, settings.silero_voice)
         silero_task = asyncio.create_task(voice.warm_up(), name="silero-tts")
+
+    tracked_tasks = {
+        name: task
+        for name, task in (
+            ("ami", ami_task),
+            ("contact-routing", contact_routing_task),
+            ("bitrix-contacts", contact_import_task),
+            ("maintenance", maintenance_task),
+            ("recording-queue", recording_task),
+            ("transcription", transcription_task),
+            ("summarization", summary_task),
+            ("bitrix-delivery", bitrix_task),
+        )
+        if task is not None
+    }
+    app.state.tasks = tracked_tasks
+
+    monitoring_task: asyncio.Task[None] | None = None
+    if (
+        settings.monitoring_enabled
+        and settings.telegram_bot_token.get_secret_value().strip()
+        and settings.telegram_alert_chat_id.strip()
+    ):
+        monitoring_task = asyncio.create_task(run_monitoring(app, settings), name="monitoring")
     try:
         yield
     finally:
         for task in (
+            monitoring_task,
             contact_import_task,
             contact_routing_task,
             ami_task,
@@ -140,6 +176,7 @@ app = FastAPI(
 app.include_router(health.router)
 app.include_router(auth.router, prefix="/api/auth")
 app.include_router(events.router, prefix="/api", dependencies=[Depends(auth.admin)])
+app.include_router(system.router, prefix="/api", dependencies=[Depends(auth.admin)])
 app.include_router(calls.router, prefix="/api", dependencies=[Depends(auth.principal)])
 app.include_router(contacts.router, prefix="/api", dependencies=[Depends(auth.manager)])
 app.include_router(statistics.router, prefix="/api", dependencies=[Depends(auth.principal)])

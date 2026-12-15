@@ -176,10 +176,15 @@ def _to_out(call: Call, voicemail_left: bool) -> CallOut:
 def _history_conditions(
     sector: Annotated[int | None, Query(ge=1, le=9)] = None,
     caller: str | None = None,
+    q: Annotated[
+        str | None, Query(max_length=200, description="Поиск по тексту расшифровки и выжимки")
+    ] = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
 ) -> list[ColumnElement[bool]]:
-    return history_conditions(sector=sector, caller=caller, date_from=date_from, date_to=date_to)
+    return history_conditions(
+        sector=sector, caller=caller, q=q, date_from=date_from, date_to=date_to,
+    )
 
 
 @router.get("/calls")
@@ -414,6 +419,101 @@ async def retranscribe_voicemail(
         job.retry_count = 0
         job.last_error = None
         job.operation_id = None
+
+
+@router.post(
+    "/calls/{call_id}/retry-transcription", status_code=204, dependencies=[Depends(manager)],
+)
+async def retry_transcription(
+    call_id: Annotated[int, Path(gt=0, lt=2**63)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    reset_text: Annotated[
+        bool, Query(description="Сбросить сохранённый текст и перераспознать заново")
+    ] = False,
+) -> None:
+    """Повторно поставить задачу расшифровки звонка в очередь."""
+    async with session.begin():
+        job = await session.get(RecordingJob, call_id, with_for_update=True)
+        if job is None:
+            raise HTTPException(404, "Задача расшифровки не найдена")
+        if job.transcription_status in ("submitting", "processing"):
+            raise HTTPException(409, "Запись уже расшифровывается")
+        full_done = job.audio_kind != "fullmsg" or job.full_transcript is not None
+        if reset_text or (job.transcription_status == "completed" and full_done):
+            job.transcript = None
+            job.full_transcript = None
+            job.dialogue_channels = False
+        job.transcription_status = "pending"
+        job.next_attempt_at = datetime.now(UTC)
+        job.retry_count = 0
+        job.last_error = None
+        job.operation_id = None
+
+
+@router.post(
+    "/calls/{call_id}/retry-summary", status_code=204, dependencies=[Depends(manager)],
+)
+async def retry_summary(
+    call_id: Annotated[int, Path(gt=0, lt=2**63)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    """Повторно поставить составление выжимки по готовой расшифровке."""
+    async with session.begin():
+        job = await session.get(RecordingJob, call_id, with_for_update=True)
+        if job is None:
+            raise HTTPException(404, "Задача обработки записи не найдена")
+        primary_ready = job.transcription_status == "completed" or (
+            job.audio_kind == "fullmsg" and job.transcript is not None
+        )
+        if not primary_ready or not (job.transcript or "").strip():
+            raise HTTPException(409, "Для выжимки нужна непустая готовая расшифровка")
+        job.summary_status = "pending"
+        job.summary_next_attempt_at = datetime.now(UTC)
+        job.summary_retry_count = 0
+        job.summary_error = None
+
+
+@router.post(
+    "/calls/{call_id}/retry-bitrix", status_code=204, dependencies=[Depends(manager)],
+)
+async def retry_bitrix(
+    call_id: Annotated[int, Path(gt=0, lt=2**63)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_uncertain: Annotated[
+        bool, Query(description="Повторить также доставки со статусом uncertain")
+    ] = False,
+) -> None:
+    """Повторить сбойную маршрутизацию или отправку в Bitrix24."""
+    async with session.begin():
+        job = await session.get(RecordingJob, call_id, with_for_update=True)
+        if job is None:
+            raise HTTPException(404, "Задача обработки записи не найдена")
+        statuses = ("failed", "uncertain") if include_uncertain else ("failed",)
+        deliveries = (
+            await session.scalars(
+                select(BitrixDelivery)
+                .where(
+                    BitrixDelivery.call_id == call_id,
+                    BitrixDelivery.status.in_(statuses),
+                )
+                .with_for_update()
+            )
+        ).all()
+        now = datetime.now(UTC)
+        retried = False
+        if job.bitrix_routing_status == "failed":
+            job.bitrix_routing_status = "pending"
+            job.bitrix_route_due_at = now
+            job.bitrix_route_attempts = 0
+            retried = True
+        for delivery in deliveries:
+            delivery.status = "pending"
+            delivery.next_attempt_at = now
+            delivery.attempts = 0
+            delivery.last_error = None
+            retried = True
+        if not retried:
+            raise HTTPException(409, "Нет сбойных задач доставки Bitrix24 для повтора")
 
 
 @router.get("/calls/{call_id}/blacklist", dependencies=[Depends(manager)])

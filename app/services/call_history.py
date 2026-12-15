@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.models import Call, RecordingJob
@@ -70,10 +70,33 @@ def _caller_condition(value: str) -> ColumnElement[bool] | None:
     return or_(*matches)
 
 
+def _text_conditions(value: str) -> list[ColumnElement[bool]]:
+    tokens = value.strip().split()[:8]
+    conditions: list[ColumnElement[bool]] = []
+    for token in tokens:
+        in_job = (
+            select(RecordingJob.call_id)
+            .where(
+                RecordingJob.call_id == Call.id,
+                or_(
+                    RecordingJob.transcript.icontains(token, autoescape=True),
+                    RecordingJob.full_transcript.icontains(token, autoescape=True),
+                    cast(RecordingJob.summary, Text).icontains(token, autoescape=True),
+                ),
+            )
+            .exists()
+        )
+        conditions.append(
+            or_(in_job, cast(Call.object_lookup, Text).icontains(token, autoescape=True))
+        )
+    return conditions
+
+
 def history_conditions(
     *,
     sector: int | None = None,
     caller: str | None = None,
+    q: str | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
 ) -> list[ColumnElement[bool]]:
@@ -82,6 +105,8 @@ def history_conditions(
         conditions.append(Call.sector == sector)
     if caller is not None and (match := _caller_condition(caller)) is not None:
         conditions.append(match)
+    if q is not None:
+        conditions.extend(_text_conditions(q))
     if date_from is not None:
         conditions.append(Call.started_at >= date_from)
     if date_to is not None:
