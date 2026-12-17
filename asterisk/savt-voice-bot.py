@@ -209,7 +209,7 @@ def _request_turn(
     result = json.loads(body)
     if not isinstance(result, dict) or result.get("status") not in (
         "answered", "operator", "done", "repeat", "emergency", "urgent_operator", "no_answer",
-        "confirm_reference", "question_ready", "small_talk", "ended",
+        "confirm_reference", "ask_reference_digits", "question_ready", "small_talk", "ended",
         *REFERENCE_PROMPTS, *FAULT_STAGES,
     ):
         raise RuntimeError("API голосового бота вернул неизвестный результат")
@@ -269,8 +269,8 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                 turn = {"status": "repeat"}
             report_bot(linkedid, turn["status"] if audio else "no_audio")
             if linkedid and not reported and turn["status"] in (
-                "answered", "confirm_reference", "no_answer", "urgent_operator", *REFERENCE_PROMPTS,
-                *FAULT_STAGES,
+                "answered", "confirm_reference", "ask_reference_digits", "no_answer",
+                "urgent_operator", *REFERENCE_PROMPTS, *FAULT_STAGES,
             ):
                 agi(f'EXEC UserEvent "SavtCall,Stage: bot_answered,Linkedid: {linkedid}"')
                 reported = True
@@ -301,6 +301,11 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                     if not isinstance(prompt_name, str) or prompt_name not in SMALL_TALK_PROMPTS:
                         raise RuntimeError("API голосового бота вернул неизвестную подсказку")
                     prompt = phrases / SMALL_TALK_PROMPTS[prompt_name]
+                    retries = 0
+                    continue
+                case "ask_reference_digits":
+                    stage, reference, pending_question = "reference", None, None
+                    prompt = phrases / "bot_ask_reference_digits"
                     retries = 0
                     continue
                 case "repeat":

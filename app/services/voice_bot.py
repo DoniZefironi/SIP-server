@@ -37,6 +37,9 @@ _PROMPTS = {
     "bot_question_afterhours": _INTRO,
     "bot_feedback_afterhours": f"Можно задать ещё вопрос. {_VOICEMAIL} {_FINISH}",
     "bot_ask_question": "Хорошо, задайте ваш вопрос.",
+    "bot_ask_reference_digits": (
+        "Назовите, пожалуйста, цифровой номер внизу справа на табличке шкафа."
+    ),
     "bot_reference_found": "Спасибо, нашла номер. Задайте ваш вопрос.",
     "bot_reference_unavailable": "Не удалось найти номер. Задайте вопрос, я попробую помочь.",
     "bot_fault_location": (
@@ -134,13 +137,6 @@ _UNKNOWN_FAULT_DETAIL = {
     "не знаю", "я не знаю", "не помню", "я не помню", "не могу сказать", "не вижу",
     "нет", "не знаю где", "не знаю где именно", "не знаю что именно",
 }
-_REFERENCE_PREFIX = re.compile(
-    r"^(?:у меня )?(?:номер\s+)?(шкаф[а]?|объект[а]?|проект[а]?)\b[\s:№,]*"
-)
-_OBJECT_TOPIC = re.compile(
-    r"\b(?:(?:шкаф|объект|проект|схем|чертеж|оборудован|безопасност|насос)\w*"
-    r"|асу|шу|(?:автоматическ|ручн)\w*\s+режим\w*)\b"
-)
 _SEPARATORS = {
     "_": "_", ".": "_", "точка": "_", "подчеркивание": "_", "нижнее подчеркивание": "_",
     "-": "-", "дефис": "-", "тире": "-", "/": "/", "дробь": "/",
@@ -155,12 +151,38 @@ _NUMBER_WORDS = {
     "девяносто": 90, "сто": 100, "двести": 200, "триста": 300, "четыреста": 400,
     "пятьсот": 500, "шестьсот": 600, "семьсот": 700, "восемьсот": 800, "девятьсот": 900,
 }
-_NUMBER_TOKEN = r"(?:[0-9]+|" + "|".join(_NUMBER_WORDS) + r")(?![^\W_])"
+_THOUSAND_WORDS = {"тысяча", "тысячи", "тысяч"}
+_NUMBER_TOKEN = r"(?:[0-9]+|" + "|".join((*_NUMBER_WORDS, *_THOUSAND_WORDS)) + r")(?![^\W_])"
 _SPOKEN_SEPARATORS = r"\b(?:" + "|".join(s for s in _SEPARATORS if len(s) > 1) + r")\b"
 _REFERENCE_SEPARATOR = r"(?:[._/-]|" + _SPOKEN_SEPARATORS + r")"
+_CABINET_TITLE_WORD = (
+    rf"(?!{_NUMBER_TOKEN}\b|номер\b|не\b|как\b|где\b|почему\b|что\b|когда\b|сколько\b"
+    r"|авари\w*\b|ошибк\w*\b|неисправн\w*\b|проблем\w*\b|работа\w*\b|включа\w*\b|запуска\w*\b)"
+    r"[^\W\d_]+"
+)
+_CABINET_TITLE = (
+    rf"(?:\s+управления(?:\s+{_CABINET_TITLE_WORD}){{0,3}}|\s+(?:савт|сосв))"
+)
+_REFERENCE_PREFIX = re.compile(
+    r"^(?:(?:это|у меня|у нас)\s+)?(?:номер\s+)?"
+    rf"(шкаф(?:а|у|ом|е)?|объект(?:а|у|ом|е)?|проект(?:а|у|ом|е)?)"
+    rf"(?:{_CABINET_TITLE})?[\s:,]*(?:(?:номер\b|№)[\s:,]*)?"
+)
+_CABINET_NAME_ONLY = re.compile(
+    r"^(?:(?:это|у меня|у нас|наш|мой)\s+)?"
+    r"(?:шкаф(?:а|у|ом|е)?|щит(?:а|у|ом|е)?|шу)"
+    r"(?:\s+(?:управления|автоматики|автоматизации))?"
+    r"(?:\s+[^\W\d_]{2,20}){0,4}"
+    r"(?:\s+савт\s+\d+[\s-]+\d+(?:[\s-]+у\d)?)?$"
+)
+_OBJECT_TOPIC = re.compile(
+    r"\b(?:(?:шкаф|объект|проект|схем|чертеж|оборудован|безопасност|насос)\w*"
+    r"|асу|шу|(?:автоматическ|ручн)\w*\s+режим\w*)\b"
+)
 _EMBEDDED_REFERENCE = re.compile(
-    r"\b(шкаф(?:а|у|ом|е)?|объект(?:а|у|ом|е)?|проект(?:а|у|ом|е)?)\b"
-    rf"[\s:]*(?:(?:номер\b|№)[\s:]*)?"
+    r"\b(шкаф(?:а|у|ом|е)?|объект(?:а|у|ом|е)?|проект(?:а|у|ом|е)?)"
+    rf"(?:{_CABINET_TITLE})?\b"
+    rf"[\s:,]*(?:(?:номер\b|№)[\s:,]*)?"
     rf"({_NUMBER_TOKEN}(?:(?:\s*{_REFERENCE_SEPARATOR}\s*|\s+){_NUMBER_TOKEN})*)"
 )
 
@@ -212,6 +234,7 @@ class VoiceTurn(BaseModel):
         "answered", "operator", "done", "ended", "repeat", "emergency", "urgent_operator",
         "no_answer",
         "confirm_reference", "reference_found", "reference_unavailable", "ask_question",
+        "ask_reference_digits",
         "question_ready", "small_talk", "ask_fault_location", "ask_fault_symptom",
     ]
     audio: str | None = None
@@ -281,6 +304,18 @@ def unknown_fault_detail(text: str) -> bool:
     return words in _UNKNOWN_FAULT_DETAIL or words in _CONFIRMED
 
 
+def needs_reference_digits(text: str) -> bool:
+    """Клиент назвал только тип/название шкафа с таблички (например «Шкаф управления СОСВ»)."""
+    stripped = text.strip()
+    if not stripped or stripped.endswith("?"):
+        return False
+    words = _normalized_words(stripped)
+    words = _GREETING_PREFIX.sub("", words).strip()
+    if not words or _QUESTION_WORDS.search(words):
+        return False
+    return bool(_CABINET_NAME_ONLY.fullmatch(words))
+
+
 def _number_groups(text: str) -> list[str]:
     groups = []
     value = None
@@ -291,6 +326,16 @@ def _number_groups(text: str) -> list[str]:
                 groups.append(str(value))
                 value = None
             groups.append(part)
+            continue
+        if part in _THOUSAND_WORDS:
+            if value is None:
+                value = 1000
+            elif 0 < value < 1000:
+                value *= 1000
+            else:
+                groups.append(str(value))
+                value = 1000
+            previous_rank = 4
             continue
         word = _NUMBER_WORDS.get(part)
         if word is None:
@@ -304,6 +349,49 @@ def _number_groups(text: str) -> list[str]:
     if value is not None:
         groups.append(str(value))
     return groups
+
+
+def reference_candidates(number: str) -> list[str]:
+    """Варианты номера объекта/шкафа для поиска по шильдику (например 1103-2026.128 -> 26_128)."""
+    candidates: list[str] = []
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    _add(number)
+    parts = [part for part in re.split(r"[._/\s-]+", number.strip()) if part]
+    if len(parts) == 1:
+        digits = parts[0]
+        if re.fullmatch(r"[0-9]{5}", digits):
+            _add(f"{digits[:2]}_{digits[2:]}")
+        elif re.fullmatch(r"20[0-9]{5}", digits):
+            _add(f"{digits[:4]}_{digits[4:]}")
+            _add(f"{digits[2:4]}_{digits[4:]}")
+        elif re.fullmatch(r"[0-9]{4}20[0-9]{5}", digits):
+            _add(f"{digits[:4]}_{digits[4:8]}_{digits[8:]}")
+            _add(f"{digits[4:8]}_{digits[8:]}")
+            _add(f"{digits[6:8]}_{digits[8:]}")
+        return candidates
+
+    # 2026_128 (или 2026_128_2) -> 26_128 (или 26_128_2)
+    if re.fullmatch(r"20[0-9]{2}", parts[0]):
+        _add("_".join((parts[0][2:], *parts[1:])))
+    # 1103_2026_128 -> 2026_128, 26_128
+    if len(parts) >= 3 and len(parts[0]) in (3, 4, 5) and re.fullmatch(r"20[0-9]{2}", parts[1]):
+        _add("_".join(parts[1:]))
+        _add("_".join((parts[1][2:], *parts[2:])))
+    # 1103_26_128 -> 26_128
+    if len(parts) >= 3 and len(parts[0]) == 4 and re.fullmatch(r"[1-3][0-9]", parts[1]):
+        _add("_".join(parts[1:]))
+    # Сказано парами: «20 26 128» или «11 03 20 26 128» / «1103 20 26 128»
+    for index in range(len(parts) - 2):
+        if parts[index] == "20" and re.fullmatch(r"[0-9]{2}", parts[index + 1]):
+            tail = parts[index + 2:]
+            if index == 0 or index <= 3:
+                _add("_".join((f"20{parts[index + 1]}", *tail)))
+                _add("_".join((parts[index + 1], *tail)))
+    return candidates
 
 
 def spoken_reference(text: str) -> VoiceReference | None:
@@ -349,6 +437,22 @@ def embedded_reference(text: str) -> VoiceReference | None:
     return spoken_reference(f"{kind} {number}")
 
 
+def _canonical_reference(number: str | None) -> str | None:
+    if not number:
+        return None
+    return re.sub(r"[._/\s-]+", "_", number.strip()).lower()
+
+
+def same_reference_number(left: str, right: str | None) -> bool:
+    canonical_right = _canonical_reference(right)
+    if canonical_right is None:
+        return False
+    return any(
+        _canonical_reference(candidate) == canonical_right
+        for candidate in reference_candidates(left)
+    )
+
+
 def question_with_history(
     question: str, history: list[VoiceExchange], reference: ObjectLookupRequest | None = None,
 ) -> str:
@@ -360,10 +464,7 @@ def question_with_history(
     ]
     if reference is not None and (follows_up or _OBJECT_TOPIC.search(words)):
         mentioned = embedded_reference(question)
-        if mentioned is None or (
-            re.sub(r"[._/\s-]+", "_", mentioned.number)
-            == re.sub(r"[._/\s-]+", "_", reference.number)
-        ):
+        if mentioned is None or same_reference_number(mentioned.number, reference.number):
             kind = "шкафа" if reference.kind == "cabinet" else "объекта"
             context.insert(0, f"Подтверждённый номер {kind} {reference.number}.")
     current = f"Текущий вопрос: {question}"

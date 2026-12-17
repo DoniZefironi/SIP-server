@@ -3,7 +3,6 @@ import base64
 import binascii
 import hmac
 import logging
-import re
 import struct
 import wave
 from collections.abc import AsyncIterator
@@ -55,10 +54,13 @@ from app.services.voice_bot import (
     confirms_reference,
     embedded_reference,
     has_spoken_question,
+    needs_reference_digits,
     needs_thinking_prompt,
     question_pcm,
     question_with_history,
+    reference_candidates,
     reference_confirmation,
+    same_reference_number,
     skips_reference,
     small_talk_prompt,
     spoken_reference,
@@ -113,15 +115,8 @@ async def resolve_call_object(
     return await _resolve_for_call(linkedid, request, client, session)
 
 
-def _canonical_number(number: str | None) -> str | None:
-    if not number:
-        return None
-    return re.sub(r"[._/\s-]+", "_", number.strip()).lower()
-
-
 def _same_reference_number(left: str, right: str | None) -> bool:
-    canonical_right = _canonical_number(right)
-    return canonical_right is not None and _canonical_number(left) == canonical_right
+    return same_reference_number(left, right)
 
 
 async def _resolve_reference(
@@ -134,13 +129,16 @@ async def _resolve_reference(
         result = await client.resolve_object(ObjectLookupRequest(number=request.number, kind=None))
         if result.status != "not_found":
             return result
-    number = request.number
-    if re.fullmatch(r"[0-9]{5}", number):
-        # Speech recognition can remove the pause between the year and serial number.
-        split = f"{number[:2]}_{number[2:]}"
-        result = await client.resolve_object(ObjectLookupRequest(number=split, kind=request.kind))
-        if result.status == "not_found" and request.kind is not None:
-            result = await client.resolve_object(ObjectLookupRequest(number=split, kind=None))
+    for candidate in reference_candidates(request.number)[1:]:
+        result = await client.resolve_object(
+            ObjectLookupRequest(number=candidate, kind=request.kind),
+        )
+        if result.status != "not_found":
+            return result
+        if request.kind is not None:
+            result = await client.resolve_object(ObjectLookupRequest(number=candidate, kind=None))
+            if result.status != "not_found":
+                return result
     return result
 
 
@@ -277,6 +275,12 @@ async def _reference_turn(
             VoiceTurn(status="confirm_reference", reference=reference, question=pending),
             await speech.synthesize(reference_confirmation(reference)),
         )
+    if (
+        dialogue.stage == "reference"
+        and needs_reference_digits(text)
+        and not is_fault_report(text)
+    ):
+        return VoiceTurn(status="ask_reference_digits"), b""
     return None
 
 

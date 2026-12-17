@@ -16,7 +16,13 @@ from app.config import Settings, get_settings
 from app.db.session import get_session
 from app.main import app
 from app.services.voice_answers import is_relevant_answer
-from app.services.voice_bot import embedded_reference, spoken_reference, voice_intent
+from app.services.voice_bot import (
+    embedded_reference,
+    needs_reference_digits,
+    reference_candidates,
+    spoken_reference,
+    voice_intent,
+)
 from app.services.voice_safety import answer_requires_operator, requires_specialist, safety_route
 
 _PATH = "/internal/telephony/answer-audio"
@@ -43,6 +49,15 @@ def _wav(pcm: bytes, *, rate: int = 8000) -> bytes:
         ("двадцать пять сто двадцать пять два", "25_125_2", None),
         ("Шкаф № 025 дефис 01 дробь 2", "025-01/2", "cabinet"),
         ("Нет, объект 24_069", "24_069", "project"),
+        ("Шкаф управления СОСВ 1103 2026 128", "1103_2026_128", "cabinet"),
+        ("1103-2026.128", "1103-2026_128", None),
+        ("две тысячи двадцать шесть точка сто двадцать восемь", "2026_128", None),
+        (
+            "одна тысяча сто три две тысячи двадцать шесть сто двадцать восемь",
+            "1103_2026_128",
+            None,
+        ),
+        ("Шкаф управления СОСВ", None, None),
         ("Где открыть документы по шкафу 25 125 2?", None, None),
         ("Нет номера", None, None),
     ],
@@ -827,3 +842,115 @@ async def test_second_turn_reference_resolves_across_kind_mismatch_and_dotted_nu
         assert answered["status"] == "answered"
     assert answer_requests[0]["confirmed_object"] == {"kind": "project", "id": 184}
     assert "Подтверждённый номер объекта 26.001" in answer_requests[0]["question"]
+
+
+def test_nameplate_digit_prompt_and_number_candidates():
+    assert needs_reference_digits("Шкаф управления СОСВ")
+    assert needs_reference_digits("Здравствуйте, у меня шкаф управления СОСВ")
+    assert needs_reference_digits("Шкаф управления САВТ 1103-032-У3")
+    assert not needs_reference_digits("Шкаф управления СОСВ, почему не работает промывка?")
+    assert not needs_reference_digits("Как подключить шкаф управления СОСВ?")
+    assert not needs_reference_digits("Нет номера")
+
+    assert embedded_reference(
+        "По шкафу управления СОСВ 1103 2026 128 не работает регенерация"
+    ).number == "1103_2026_128"
+    assert reference_candidates("1103-2026_128") == ["1103-2026_128", "2026_128", "26_128"]
+    assert reference_candidates("2026_128") == ["2026_128", "26_128"]
+    assert reference_candidates("20_26_128") == ["20_26_128", "2026_128", "26_128"]
+    assert reference_candidates("2026128") == ["2026128", "2026_128", "26_128"]
+
+
+async def test_cabinet_nameplate_asks_for_digits_and_resolves_short_project_number(monkeypatch):
+    real_client = httpx.AsyncClient
+    spoken = iter((
+        "Шкаф управления СОСВ",
+        "1103 2026 128",
+        "Да",
+        "По шкафу 2026 128 почему не запускается регенерация?",
+    ))
+    match = {
+        "kind": "project", "cabinet_id": None, "cabinet_number": None,
+        "project_id": 210, "project_number": "26_128", "bitrix_deal_id": "5001",
+    }
+    stored_lookup = None
+
+    class Transaction:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def execute(_stmt):
+        return SimpleNamespace(one_or_none=lambda: (1, None))
+
+    async def scalar(stmt):
+        nonlocal stored_lookup
+        if "UPDATE calls" in str(stmt):
+            stored_lookup = stmt.compile().params["object_lookup"]
+            return 1
+        return stored_lookup
+
+    session = SimpleNamespace(
+        begin=lambda: Transaction(),
+        execute=AsyncMock(side_effect=execute),
+        scalar=AsyncMock(side_effect=scalar),
+    )
+    resolve_requests = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "stt.api.cloud.yandex.net":
+            return httpx.Response(200, json={"result": next(spoken)})
+        if request.url.path.endswith("/resolve-object"):
+            body = json.loads(request.content)
+            resolve_requests.append(body)
+            if body["number"] == "26_128":
+                return httpx.Response(200, json={"status": "found", "match": match})
+            return httpx.Response(200, json={"status": "not_found", "match": None})
+        assert request.url.host == "tts.api.cloud.yandex.net"
+        return httpx.Response(200, content=_PCM)
+
+    monkeypatch.setattr(
+        "app.api.call_objects.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: session)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_settings,
+        lambda: Settings(savtassist_api_secret="test-secret", speechkit_api_key="test-key"),
+    )
+    path = "/internal/telephony/voice-turn"
+    payload = {
+        "audio": base64.b64encode(_wav(_PCM)).decode(), "prepare_question": True,
+        "linkedid": "call-nameplate",
+    }
+    async with real_client(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        first = (
+            await api.post(path, headers=_HEADERS, json={**payload, "stage": "reference"})
+        ).json()
+        assert first["status"] == "ask_reference_digits"
+
+        second = (
+            await api.post(path, headers=_HEADERS, json={**payload, "stage": "reference"})
+        ).json()
+        assert second["status"] == "confirm_reference"
+        assert second["reference"] == {"number": "1103_2026_128"}
+
+        confirmed = (await api.post(path, headers=_HEADERS, json={
+            **payload, "stage": "confirm_reference", "reference": second["reference"],
+        })).json()
+        assert confirmed["status"] == "reference_found"
+        assert resolve_requests == [
+            {"number": "1103_2026_128"},
+            {"number": "2026_128"},
+            {"number": "26_128"},
+        ]
+
+        followup = (
+            await api.post(path, headers=_HEADERS, json={**payload, "stage": "question"})
+        ).json()
+        assert followup["status"] == "question_ready"
