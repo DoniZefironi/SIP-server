@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
@@ -19,6 +19,7 @@ from app.config import get_settings
 from app.db.models import BitrixContact, BitrixDelivery, Call, CallEvent, RecordingJob
 from app.db.session import get_session
 from app.services.bitrix import Bitrix, BitrixError, positive_id
+from app.services.call_export import load_export_records, render_export_json, render_export_txt
 from app.services.call_history import (
     TAB_CONDITIONS,
     VOICEMAIL_LEFT,
@@ -252,6 +253,93 @@ async def count_calls(
         select(*call_count_columns()).select_from(Call).where(*conditions)
     )
     return CallCounts.model_validate(result.mappings().one())
+
+
+def _export_response(
+    records: list[dict], export_format: Literal["txt", "json"], stem: str,
+) -> Response:
+    if export_format == "json":
+        body = render_export_json(records)
+        media_type = "application/json; charset=utf-8"
+        ext = "json"
+    else:
+        body = render_export_txt(records)
+        media_type = "text/plain; charset=utf-8"
+        ext = "txt"
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{stem}.{ext}"'},
+    )
+
+
+def _parse_export_ids(raw: str) -> list[int]:
+    tokens = [token.strip() for token in raw.split(",") if token.strip()]
+    if not tokens or len(tokens) > 100 or any(not token.isdigit() for token in tokens):
+        raise HTTPException(422, "Параметр ids должен содержать от 1 до 100 целых ID через запятую")
+    ids = [int(token) for token in tokens]
+    if any(call_id <= 0 for call_id in ids):
+        raise HTTPException(422, "ID звонка должен быть положительным числом")
+    return ids
+
+
+@router.get("/calls/export")
+async def export_calls(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    conditions: Annotated[list[ColumnElement[bool]], Depends(_history_conditions)],
+    format: Annotated[
+        Literal["txt", "json"], Query(description="Формат файла: txt или json")
+    ] = "txt",
+    ids: Annotated[str | None, Query(description="Список ID звонков через запятую")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    outcome: Outcome | None = None,
+    tab: CallTab | None = None,
+    voicemail: Annotated[bool | None, Query(description="Фильтр пропущенных по голосовому")] = None,
+) -> Response:
+    """Экспортировать выбранные или отфильтрованные диалоги звонков файлом."""
+    if ids is not None:
+        selected_ids = _parse_export_ids(ids)
+        calls = (
+            await session.scalars(
+                select(Call).where(Call.id.in_(selected_ids)).order_by(Call.id.desc())
+            )
+        ).all()
+    else:
+        if voicemail is not None:
+            if tab not in (None, CallTab.MISSED):
+                raise HTTPException(422, "Фильтр голосовых сообщений применяется к пропущенным")
+            tab = CallTab.MISSED
+            conditions.append(VOICEMAIL_LEFT if voicemail else ~VOICEMAIL_LEFT)
+        if tab is not None:
+            conditions.append(TAB_CONDITIONS[tab])
+        if outcome is not None:
+            conditions.append(Call.outcome == outcome)
+        calls = (
+            await session.scalars(
+                select(Call).where(*conditions).order_by(Call.id.desc()).limit(limit)
+            )
+        ).all()
+    records = await load_export_records(session, calls, get_settings())
+    return _export_response(records, format, "calls-export")
+
+
+@router.get(
+    "/calls/{call_id}/export",
+    responses={404: {"model": NotFoundOut, "description": "Звонок не найден"}},
+)
+async def export_call(
+    call_id: int,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    format: Annotated[
+        Literal["txt", "json"], Query(description="Формат файла: txt или json")
+    ] = "txt",
+) -> Response:
+    """Экспортировать один диалог звонка (расшифровка, поиск объекта, диагностика Аси, Bitrix24)."""
+    call = await session.get(Call, call_id)
+    if call is None:
+        raise HTTPException(404, "звонок не найден")
+    records = await load_export_records(session, [call], get_settings())
+    return _export_response(records, format, f"call-{call_id}")
 
 
 @router.get(

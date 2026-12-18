@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.db.models import Call
+from app.db.models import Call, CallEvent
 from app.db.session import get_session
 from app.services.aiai import AiaiError
 from app.services.local_synthesis import SileroError
@@ -394,6 +394,18 @@ async def _confirmed_lookup(session: AsyncSession, linkedid: str) -> CallObjectL
     return None
 
 
+async def _record_bot_turn(
+    session: AsyncSession | None, linkedid: str | None, payload: dict[str, str],
+) -> None:
+    if session is None or not linkedid or not hasattr(session, "add"):
+        return
+    try:
+        async with session.begin():
+            session.add(CallEvent(event="SavtBotTurn", linkedid=linkedid, payload=payload))
+    except (SQLAlchemyError, OSError) as error:
+        log.warning("voice turn trace not saved type=%s", type(error).__name__)
+
+
 async def _process_audio(
     pcm: bytes,
     client: SavtAssist,
@@ -407,48 +419,79 @@ async def _process_audio(
         started = perf_counter()
         question = await speech.recognize(pcm)
         recognized = perf_counter()
-        safety = safety_route(question)
-        log.info("voice turn %s stt_ms=%d", safety or "recognized", (recognized - started) * 1000)
-        if safety is not None:
-            return VoiceTurn(status=safety), b""
-        intent = voice_intent(question)
-        if local_prompts and intent in ("question", "repeat"):
-            prompt = small_talk_prompt(question)
-            if prompt is not None:
-                return VoiceTurn(status="small_talk", prompt=prompt), b""
-        if dialogue is not None and session is not None:
-            can_lookup = intent == "question" and dialogue.stage in ("reference", "question")
-            can_confirm = dialogue.stage == "confirm_reference" and (
-                intent == "question" or confirms_reference(question)
-            )
-            if can_lookup or can_confirm:
-                reference_turn = await _reference_turn(question, dialogue, client, speech, session)
-                if reference_turn is not None:
-                    return reference_turn
-        if intent != "question":
-            return VoiceTurn(status=intent), b""
+        turn, audio = await _route_recognized(
+            question, client, speech, dialogue, session,
+            local_prompts=local_prompts, stt_ms=int((recognized - started) * 1000),
+        )
+        if dialogue is not None and dialogue.linkedid:
+            trace = {
+                "endpoint": "voice-turn",
+                "stage": dialogue.stage,
+                "heard": question[:500],
+                "status": turn.status,
+            }
+            if turn.reference is not None:
+                trace["reference"] = turn.reference.number
+                if turn.reference.kind:
+                    trace["reference_kind"] = turn.reference.kind
+            if turn.exchange is not None:
+                trace["answer"] = turn.exchange.answer[:600]
+            await _record_bot_turn(session, dialogue.linkedid, trace)
+        return turn, audio
 
-        if requires_specialist(question):
-            return VoiceTurn(status="operator"), b""
-        if dialogue is not None and dialogue.pending_question and dialogue.stage in (
-            "fault_location", "fault_symptom",
-        ):
-            return _clarify_fault(
-                question, dialogue.pending_question,
-                asking_location=dialogue.stage == "fault_location",
-            ), b""
-        history = dialogue.history if dialogue else []
-        if not has_spoken_question(question, history) and not (
-            dialogue and dialogue.clarify_fault and dialogue.prepare_question
-            and is_fault_report(question)
-        ):
-            return VoiceTurn(status="repeat"), b""
-        if dialogue is not None and dialogue.prepare_question:
-            return _prepare_question(question, dialogue), b""
-        lookup = None
-        if dialogue is not None and dialogue.linkedid and session is not None:
-            lookup = await _confirmed_lookup(session, dialogue.linkedid)
-        return await _spoken_answer(question, history, client, speech, lookup)
+
+async def _route_recognized(
+    question: str,
+    client: SavtAssist,
+    speech: VoiceSpeech,
+    dialogue: VoiceTurnRequest | None,
+    session: AsyncSession | None,
+    *,
+    local_prompts: bool,
+    stt_ms: int,
+) -> tuple[VoiceTurn, bytes]:
+    safety = safety_route(question)
+    log.info("voice turn %s stt_ms=%d", safety or "recognized", stt_ms)
+    if safety is not None:
+        return VoiceTurn(status=safety), b""
+    intent = voice_intent(question)
+    if local_prompts and intent in ("question", "repeat"):
+        prompt = small_talk_prompt(question)
+        if prompt is not None:
+            return VoiceTurn(status="small_talk", prompt=prompt), b""
+    if dialogue is not None and session is not None:
+        can_lookup = intent == "question" and dialogue.stage in ("reference", "question")
+        can_confirm = dialogue.stage == "confirm_reference" and (
+            intent == "question" or confirms_reference(question)
+        )
+        if can_lookup or can_confirm:
+            reference_turn = await _reference_turn(question, dialogue, client, speech, session)
+            if reference_turn is not None:
+                return reference_turn
+    if intent != "question":
+        return VoiceTurn(status=intent), b""
+
+    if requires_specialist(question):
+        return VoiceTurn(status="operator"), b""
+    if dialogue is not None and dialogue.pending_question and dialogue.stage in (
+        "fault_location", "fault_symptom",
+    ):
+        return _clarify_fault(
+            question, dialogue.pending_question,
+            asking_location=dialogue.stage == "fault_location",
+        ), b""
+    history = dialogue.history if dialogue else []
+    if not has_spoken_question(question, history) and not (
+        dialogue and dialogue.clarify_fault and dialogue.prepare_question
+        and is_fault_report(question)
+    ):
+        return VoiceTurn(status="repeat"), b""
+    if dialogue is not None and dialogue.prepare_question:
+        return _prepare_question(question, dialogue), b""
+    lookup = None
+    if dialogue is not None and dialogue.linkedid and session is not None:
+        lookup = await _confirmed_lookup(session, dialogue.linkedid)
+    return await _spoken_answer(question, history, client, speech, lookup)
 
 
 def _with_audio(turn: VoiceTurn, audio: bytes) -> VoiceTurn:
@@ -515,11 +558,23 @@ async def voice_answer(
     async with _voice_deadline(data.linkedid):
         safety = safety_route(data.question)
         if safety is not None:
+            await _record_bot_turn(session, data.linkedid, {
+                "endpoint": "voice-answer", "question": data.question[:500], "status": safety,
+            })
             return VoiceTurn(status=safety)
         if requires_specialist(data.question):
+            await _record_bot_turn(session, data.linkedid, {
+                "endpoint": "voice-answer", "question": data.question[:500], "status": "operator",
+            })
             return VoiceTurn(status="operator")
         lookup = await _confirmed_lookup(session, data.linkedid) if data.linkedid else None
         turn, audio = await _spoken_answer(
             data.question, data.history, client, _speech(settings, http), lookup,
         )
+        trace = {
+            "endpoint": "voice-answer", "question": data.question[:500], "status": turn.status,
+        }
+        if turn.exchange is not None:
+            trace["answer"] = turn.exchange.answer[:600]
+        await _record_bot_turn(session, data.linkedid, trace)
         return _with_audio(turn, audio)
