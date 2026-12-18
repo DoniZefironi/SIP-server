@@ -129,10 +129,21 @@ _NO_REFERENCE = {
     "не знаю", "я не знаю номера", "я не знаю номер", "у меня нет номера", "без номера",
     "пропустить", "нет", "неверно", "нет неверно", "не тот номер",
 }
+_CONFIRMED_STRONG = {
+    "да", "дада", "дадада", "ага", "угу", "угум", "мгм",
+    "ес", "yes", "ок", "окей", "ok", "okay",
+    "верно", "правильно", "точно", "конечно", "именно", "подтверждаю",
+    "хорошо", "ладно", "отлично", "супер", "подходит", "совпадает", "пойдет",
+}
+_CONFIRMED_FILLERS = {
+    "ну", "все", "так", "это", "он", "она", "оно", "тот", "такой", "самый",
+    "прям", "абсолютно", "совершенно", "действительно", "есть",
+}
 _CONFIRMED = {
     "да", "ага", "угу",
     "верно", "да верно", "да правильно", "правильно", "все верно", "да все верно",
 }
+_STRETCHED_LETTER = re.compile(r"([а-яa-z])\1{2,}")
 _UNKNOWN_FAULT_DETAIL = {
     "не знаю", "я не знаю", "не помню", "я не помню", "не могу сказать", "не вижу",
     "нет", "не знаю где", "не знаю где именно", "не знаю что именно",
@@ -163,13 +174,22 @@ _CABINET_TITLE_WORD = (
 _CABINET_TITLE = (
     rf"(?:\s+управления(?:\s+{_CABINET_TITLE_WORD}){{0,3}}|\s+(?:савт|сосв))"
 )
+_REFERENCE_INTRO = (
+    r"(?:(?:а|ну|и)\s+)?"
+    r"(?:(?:теперь|дальше|еще|давай(?:те)?|вот|тогда)\s+)*"
+    r"(?:(?:у меня|у нас|я хочу|хочу|можно|есть)\s+)?"
+    r"(?:(?:еще|теперь|тоже|другой)\s+)?"
+    r"(?:(?:вопрос|спросить|уточнить|узнать)\s+)?"
+    r"(?:(?:это|по|про|на|наш|мой)\s+)?"
+)
 _REFERENCE_PREFIX = re.compile(
-    r"^(?:(?:это|у меня|у нас)\s+)?(?:номер\s+)?"
+    rf"^{_REFERENCE_INTRO}(?:номер\s+)?"
     rf"(шкаф(?:а|у|ом|е)?|объект(?:а|у|ом|е)?|проект(?:а|у|ом|е)?)"
     rf"(?:{_CABINET_TITLE})?[\s:,]*(?:(?:номер\b|№)[\s:,]*)?"
 )
+_BARE_NUMBER_INTRO = re.compile(rf"^{_REFERENCE_INTRO}(?:номер\b[\s:,]*|№[\s:,]*)")
 _CABINET_NAME_ONLY = re.compile(
-    r"^(?:(?:это|у меня|у нас|наш|мой)\s+)?"
+    rf"^{_REFERENCE_INTRO}"
     r"(?:шкаф(?:а|у|ом|е)?|щит(?:а|у|ом|е)?|шу)"
     r"(?:\s+(?:управления|автоматики|автоматизации))?"
     r"(?:\s+[^\W\d_]{2,20}){0,4}"
@@ -296,7 +316,16 @@ def skips_reference(text: str) -> bool:
 
 
 def confirms_reference(text: str) -> bool:
-    return _normalized_words(text) in _CONFIRMED
+    words = _normalized_words(text)
+    if not words:
+        return False
+    tokens = [_STRETCHED_LETTER.sub(r"\1", token) for token in words.split()]
+    if not 1 <= len(tokens) <= 8:
+        return False
+    return (
+        any(token in _CONFIRMED_STRONG for token in tokens)
+        and all(token in _CONFIRMED_STRONG or token in _CONFIRMED_FILLERS for token in tokens)
+    )
 
 
 def unknown_fault_detail(text: str) -> bool:
@@ -317,38 +346,80 @@ def needs_reference_digits(text: str) -> bool:
 
 
 def _number_groups(text: str) -> list[str]:
-    groups = []
-    value = None
+    groups: list[str] = []
+    zeros = ""
+    value: int | None = None
     previous_rank = 0
+
+    def _flush() -> None:
+        nonlocal zeros, value
+        if value is not None:
+            groups.append(f"{zeros}{value}")
+            zeros = ""
+            value = None
+        elif zeros:
+            groups.append(zeros)
+            zeros = ""
+
     for part in text.replace(",", " ").split():
         if re.fullmatch(r"[0-9]+", part):
+            if re.fullmatch(r"0+", part):
+                if value is not None:
+                    _flush()
+                zeros += part
+                previous_rank = 0
+                continue
             if value is not None:
-                groups.append(str(value))
-                value = None
-            groups.append(part)
+                _flush()
+            groups.append(f"{zeros}{part}")
+            zeros = ""
+            previous_rank = 0
             continue
         if part in _THOUSAND_WORDS:
+            if zeros and value is None:
+                _flush()
             if value is None:
                 value = 1000
             elif 0 < value < 1000:
                 value *= 1000
             else:
-                groups.append(str(value))
+                _flush()
                 value = 1000
             previous_rank = 4
             continue
         word = _NUMBER_WORDS.get(part)
         if word is None:
             return []
+        if word == 0:
+            if value is not None:
+                _flush()
+            zeros += "0"
+            previous_rank = 0
+            continue
         rank = 3 if word >= 100 else 2 if word >= 10 else 1
         if value is not None and rank >= previous_rank:
-            groups.append(str(value))
-            value = None
+            _flush()
         value = (value or 0) + word
         previous_rank = 1 if 10 <= word < 20 else rank
-    if value is not None:
-        groups.append(str(value))
+    _flush()
     return groups
+
+
+def _collapse_leading_zeros(parts: list[str]) -> list[str]:
+    collapsed: list[str] = []
+    zeros = ""
+    for part in parts:
+        if re.fullmatch(r"0+", part):
+            zeros += part
+            continue
+        if zeros:
+            collapsed.append(zeros + part)
+            zeros = ""
+        else:
+            collapsed.append(part)
+    if zeros:
+        collapsed.append(zeros)
+    return collapsed
 
 
 def reference_candidates(number: str) -> list[str]:
@@ -360,7 +431,11 @@ def reference_candidates(number: str) -> list[str]:
             candidates.append(candidate)
 
     _add(number)
-    parts = [part for part in re.split(r"[._/\s-]+", number.strip()) if part]
+    raw_parts = [part for part in re.split(r"[._/\s-]+", number.strip()) if part]
+    parts = _collapse_leading_zeros(raw_parts)
+    if parts != raw_parts and parts:
+        _add("_".join(parts))
+
     if len(parts) == 1:
         digits = parts[0]
         if re.fullmatch(r"[0-9]{5}", digits):
@@ -374,21 +449,25 @@ def reference_candidates(number: str) -> list[str]:
             _add(f"{digits[6:8]}_{digits[8:]}")
         return candidates
 
-    # 2026_128 (или 2026_128_2) -> 26_128 (или 26_128_2)
+    # 2026_001 (или 2026_128_2) -> 26_001 (или 26_128_2)
     if re.fullmatch(r"20[0-9]{2}", parts[0]):
         _add("_".join((parts[0][2:], *parts[1:])))
-    # 1103_2026_128 -> 2026_128, 26_128
-    if len(parts) >= 3 and len(parts[0]) in (3, 4, 5) and re.fullmatch(r"20[0-9]{2}", parts[1]):
-        _add("_".join(parts[1:]))
-        _add("_".join((parts[1][2:], *parts[2:])))
+    # 1106_2026_001 или 11_06_2026_001 -> 1106_2026_001, 2026_001, 26_001
+    for index in range(1, min(len(parts) - 1, 4)):
+        if re.fullmatch(r"20[0-9]{2}", parts[index]):
+            if index == 2 and len(parts[0]) + len(parts[1]) in (3, 4, 5):
+                _add("_".join((f"{parts[0]}{parts[1]}", *parts[index:])))
+            _add("_".join(parts[index:]))
+            _add("_".join((parts[index][2:], *parts[index + 1:])))
+            break
     # 1103_26_128 -> 26_128
     if len(parts) >= 3 and len(parts[0]) == 4 and re.fullmatch(r"[1-3][0-9]", parts[1]):
         _add("_".join(parts[1:]))
-    # Сказано парами: «20 26 128» или «11 03 20 26 128» / «1103 20 26 128»
+    # Сказано парами: «20 26 128» или «11 06 20 26 001» / «1103 20 26 128»
     for index in range(len(parts) - 2):
         if parts[index] == "20" and re.fullmatch(r"[0-9]{2}", parts[index + 1]):
             tail = parts[index + 2:]
-            if index == 0 or index <= 3:
+            if index <= 3:
                 _add("_".join((f"20{parts[index + 1]}", *tail)))
                 _add("_".join((parts[index + 1], *tail)))
     return candidates
@@ -403,7 +482,9 @@ def spoken_reference(text: str) -> VoiceReference | None:
         kind = "cabinet" if prefix[1].startswith("шкаф") else "project"
         text = text[prefix.end():]
     else:
-        text = text.removeprefix("номер ").removeprefix("№").lstrip()
+        bare = _BARE_NUMBER_INTRO.match(text)
+        if bare:
+            text = text[bare.end():]
 
     parts = re.split(f"({_REFERENCE_SEPARATOR})", text)
     number_parts = []

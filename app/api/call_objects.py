@@ -270,13 +270,15 @@ async def _reference_turn(
                     )
                 )
             ):
+                if pending is None:
+                    return VoiceTurn(status="reference_found"), b""
                 return None
         return (
             VoiceTurn(status="confirm_reference", reference=reference, question=pending),
             await speech.synthesize(reference_confirmation(reference)),
         )
     if (
-        dialogue.stage == "reference"
+        dialogue.stage in ("reference", "question")
         and needs_reference_digits(text)
         and not is_fault_report(text)
     ):

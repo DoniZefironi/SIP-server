@@ -321,6 +321,8 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                     continue
             retries = 0
             if turn["status"] in REFERENCE_PROMPTS:
+                if turn["status"] == "reference_found":
+                    history.clear()
                 stage, reference, pending_question = "question", None, None
                 prompt = phrases / REFERENCE_PROMPTS[turn["status"]]
                 continue
