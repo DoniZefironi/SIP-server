@@ -211,7 +211,12 @@ async def test_deal_and_all_distinct_contact_owners() -> None:
     targets = await destinations(call, _SUMMARY.deal_code, client, Settings())
 
     assert set(targets) == {("deal", 55), ("chat", 7), ("chat", 8)}
-    assert targets["deal", 55] is None
+    assert targets["deal", 55] == (
+        "Совпадения по номеру: "
+        "[URL=https://portal.example/crm/contact/details/11/]Первый ［USER=50］[/URL], "
+        "[URL=https://portal.example/crm/contact/details/12/]Второй[/URL], "
+        "[URL=https://portal.example/crm/contact/details/13/]Третий[/URL]"
+    )
     assert targets["chat", 7] == (
         "Совпадения по номеру: [URL=https://portal.example/crm/contact/details/11/]"
         "Первый ［USER=50］[/URL], [URL=https://portal.example/crm/contact/details/12/]Второй[/URL]"
@@ -237,8 +242,40 @@ async def test_confirmed_call_object_takes_priority_over_transcript_code() -> No
     )
 
     targets = await destinations(call, _SUMMARY.deal_code, client, Settings())
-    assert targets == {("deal", 4582): None}
+    assert targets == {("deal", 4582): "Кто звонил: номер скрыт или недоступен"}
     client.find_deal.assert_not_awaited()
+
+
+async def test_deal_owner_gets_personal_chat_and_deal_comment_includes_caller() -> None:
+    client = AsyncMock(spec=Bitrix)
+    client.find_by_phone.return_value = []
+    client.caller_cards.side_effect = lambda kind, ids: (
+        [CallerCard(55, "Сделка 26_126", 22)] if kind == "deal" else []
+    )
+    call = Call(
+        id=90,
+        started_at=datetime.now(UTC),
+        caller="+375291234567",
+        sector=2,
+        object_lookup={
+            "number": "2026_126-1",
+            "status": "found",
+            "match": {"kind": "cabinet", "bitrix_deal_id": "55"},
+        },
+    )
+
+    targets = await destinations(call, None, client, Settings(bitrix_sector_recipients={2: 19}))
+
+    assert targets == {
+        ("deal", 55): "Кто звонил: +375291234567",
+        ("chat", 22): "Кто звонил: +375291234567",
+    }
+    deal_delivery = BitrixDelivery(
+        call_id=90, destination="deal", target_id=55, part=1, parts=1,
+        caller_details=targets["deal", 55],
+    )
+    comment = _delivery_message("SAVT-CALL-90-1", deal_delivery, call, _SUMMARY.model_dump())
+    assert comment.splitlines()[1] == "Кто звонил: +375291234567"
 
 
 async def test_company_fallback_if_deal_and_contact_do_not_resolve() -> None:

@@ -1070,3 +1070,111 @@ async def test_caller_can_name_or_switch_cabinet_after_general_questions(monkeyp
             await api.post(path, headers=_HEADERS, json={**payload, "stage": "question"})
         ).json()
         assert repeated["status"] == "reference_found"
+
+
+async def test_equipment_question_without_number_suggests_reference_and_answers_after_confirmation(
+    monkeypatch,
+):
+    real_client = httpx.AsyncClient
+    spoken = iter(("26 128", "Да"))
+    match = {
+        "kind": "project", "cabinet_id": None, "cabinet_number": None,
+        "project_id": 210, "project_number": "26_128", "bitrix_deal_id": "5001",
+    }
+    stored_lookup = None
+
+    class Transaction:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def execute(_stmt):
+        return SimpleNamespace(one_or_none=lambda: (1, None))
+
+    async def scalar(stmt):
+        nonlocal stored_lookup
+        if "UPDATE calls" in str(stmt):
+            stored_lookup = stmt.compile().params["object_lookup"]
+            return 1
+        return stored_lookup
+
+    session = SimpleNamespace(
+        begin=lambda: Transaction(),
+        execute=AsyncMock(side_effect=execute),
+        scalar=AsyncMock(side_effect=scalar),
+    )
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "stt.api.cloud.yandex.net":
+            return httpx.Response(200, json={"result": next(spoken)})
+        if request.url.path.endswith("/resolve-object"):
+            return httpx.Response(200, json={"status": "found", "match": match})
+        if request.url.path.endswith("/answer-question"):
+            body = json.loads(request.content)
+            if body.get("confirmed_object") is None:
+                return httpx.Response(200, json={"status": "needs_operator", "answer": None})
+            return httpx.Response(
+                200,
+                json={
+                    "status": "answered",
+                    "answer": "Допустимая температура шкафа от 0 до +40 градусов, нужен подогрев.",
+                },
+            )
+        assert request.url.host == "tts.api.cloud.yandex.net"
+        return httpx.Response(200, content=_PCM)
+
+    monkeypatch.setattr(
+        "app.api.call_objects.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: session)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_settings,
+        lambda: Settings(savtassist_api_secret="test-secret", speechkit_api_key="test-key"),
+    )
+    original_question = "У меня шкаф в помещении до минус 5 градусов, нужно подогревать?"
+    audio = base64.b64encode(_wav(_PCM)).decode()
+    async with real_client(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        suggested = (await api.post(
+            "/internal/telephony/voice-answer",
+            headers={"X-Telephony-Secret": "test-secret"},
+            json={"question": original_question, "linkedid": "call-suggest"},
+        )).json()
+        assert suggested["status"] == "suggest_reference"
+        assert suggested["question"] == original_question
+
+        confirm = (await api.post(
+            "/internal/telephony/voice-turn",
+            headers=_HEADERS,
+            json={
+                "audio": audio, "stage": "reference", "prepare_question": True,
+                "pending_question": suggested["question"], "linkedid": "call-suggest",
+            },
+        )).json()
+        assert confirm["status"] == "confirm_reference"
+        assert confirm["question"] == original_question
+
+        ready = (await api.post(
+            "/internal/telephony/voice-turn",
+            headers=_HEADERS,
+            json={
+                "audio": audio, "stage": "confirm_reference", "prepare_question": True,
+                "reference": confirm["reference"], "pending_question": confirm["question"],
+                "linkedid": "call-suggest",
+            },
+        )).json()
+        assert ready["status"] == "question_ready"
+        assert ready["question"] == original_question
+
+        answered = (await api.post(
+            "/internal/telephony/voice-answer",
+            headers={"X-Telephony-Secret": "test-secret"},
+            json={"question": ready["question"], "linkedid": "call-suggest"},
+        )).json()
+        assert answered["status"] == "answered"
+        assert "от 0 до +40" in answered["exchange"]["answer"]

@@ -24,13 +24,11 @@ _MAX_ANSWER_BYTES = 2_000_000
 _PCM = {"format": "lpcm", "sampleRateHertz": "8000", "lang": "ru-RU"}
 _STT_URL = "https://stt.api.cloud.yandex.net/speech/v1/stt:recognize"
 _TTS_URL = "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize"
-_INTRO = (
-    "Здравствуйте, я виртуальный оператор Ася. Чем могу помочь? "
-    "Назовите номер объекта или шкафа либо сразу задайте вопрос."
-)
+_INTRO = "Здравствуйте, я Ася. Назовите номер шкафа или задайте вопрос."
 _TRANSFER = "Чтобы связаться с сотрудником, нажмите ноль или скажите «оператор»."
 _VOICEMAIL = "Чтобы оставить сообщение, нажмите ноль или скажите «оставить сообщение»."
 _FINISH = "Если всё ясно, нажмите один или скажите «вопрос решён»."
+_SUGGEST_REF = "Чтобы проверить инструкцию вашего шкафа, назовите цифровой номер на его табличке."
 _PROMPTS = {
     "bot_question": _INTRO,
     "bot_feedback": f"Можно задать ещё вопрос. {_TRANSFER} {_FINISH}",
@@ -40,6 +38,8 @@ _PROMPTS = {
     "bot_ask_reference_digits": (
         "Назовите, пожалуйста, цифровой номер внизу справа на табличке шкафа."
     ),
+    "bot_suggest_reference": f"{_SUGGEST_REF} {_TRANSFER}",
+    "bot_suggest_reference_afterhours": f"{_SUGGEST_REF} {_VOICEMAIL}",
     "bot_reference_found": "Спасибо, нашла номер. Задайте ваш вопрос.",
     "bot_reference_unavailable": "Не удалось найти номер. Задайте вопрос, я попробую помочь.",
     "bot_fault_location": (
@@ -199,6 +199,12 @@ _OBJECT_TOPIC = re.compile(
     r"\b(?:(?:шкаф|объект|проект|схем|чертеж|оборудован|безопасност|насос)\w*"
     r"|асу|шу|(?:автоматическ|ручн)\w*\s+режим\w*)\b"
 )
+_EQUIPMENT_QUESTION = re.compile(
+    r"\b(?:(?:шкаф|объект|проект|схем|чертеж|оборудован|насос|панел|экран|диспле"
+    r"|контроллер|датчик|клапан|регенерац|промывк|дозатор|реактор|мешалк|температур"
+    r"|уровн|авари|ошибк|реле|автомат|подогрев)\w*"
+    r"|асу|шу|плк|сосв|(?:автоматическ|ручн)\w*\s+режим\w*)\b"
+)
 _EMBEDDED_REFERENCE = re.compile(
     r"\b(шкаф(?:а|у|ом|е)?|объект(?:а|у|ом|е)?|проект(?:а|у|ом|е)?)"
     rf"(?:{_CABINET_TITLE})?\b"
@@ -239,8 +245,12 @@ class VoiceTurnRequest(BaseModel):
         if self.stage in ("fault_location", "fault_symptom"):
             if not (self.clarify_fault and self.prepare_question and self.pending_question):
                 raise ValueError("Для уточнения нужен исходный вопрос")
-        elif self.pending_question is not None and self.stage != "confirm_reference":
-            raise ValueError("Ожидающий вопрос допустим при подтверждении номера или уточнении")
+        elif self.pending_question is not None and self.stage not in (
+            "reference", "confirm_reference",
+        ):
+            raise ValueError(
+                "Ожидающий вопрос допустим при запросе/подтверждении номера или уточнении"
+            )
         return self
 
 
@@ -254,7 +264,7 @@ class VoiceTurn(BaseModel):
         "answered", "operator", "done", "ended", "repeat", "emergency", "urgent_operator",
         "no_answer",
         "confirm_reference", "reference_found", "reference_unavailable", "ask_question",
-        "ask_reference_digits",
+        "ask_reference_digits", "suggest_reference",
         "question_ready", "small_talk", "ask_fault_location", "ask_fault_symptom",
     ]
     audio: str | None = None
@@ -343,6 +353,11 @@ def needs_reference_digits(text: str) -> bool:
     if not words or _QUESTION_WORDS.search(words):
         return False
     return bool(_CABINET_NAME_ONLY.fullmatch(words))
+
+
+def needs_object_for_answer(question: str) -> bool:
+    """Вопрос относится к конкретному шкафу или оборудованию, но номер ещё не назван."""
+    return bool(_EQUIPMENT_QUESTION.search(_normalized_words(question)))
 
 
 def _number_groups(text: str) -> list[str]:

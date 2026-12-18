@@ -57,15 +57,24 @@ async def destinations(
                         owner_links[card.owner_id].append(link)
                 break
 
+    if deal is not None:
+        for card in await client.caller_cards("deal", [deal]):
+            if card.id == deal and card.owner_id is not None and card.owner_id not in owner_links:
+                owner_links[card.owner_id] = matched_links
+
     if not owner_links:
         recipient = settings.bitrix_sector_recipients.get(call.sector)
         fallback = positive_id(recipient) or positive_id(settings.bitrix_default_recipient)
         if fallback:
             owner_links[fallback] = matched_links
 
-    crm = {("deal", deal)} if deal else cards
-    targets: dict[tuple[str, int], str | None] = dict.fromkeys(crm)
     label = "Совпадения по номеру" if len(cards) > 1 else "Кто звонил"
+    caller_line = (
+        f"{label}: {', '.join(matched_links)}" if matched_links else _caller_phone_line(call)
+    )
+    targets: dict[tuple[str, int], str | None] = (
+        {("deal", deal): caller_line} if deal is not None else dict.fromkeys(cards)
+    )
     for owner, links in owner_links.items():
         targets["chat", owner] = (
             f"{label}: {', '.join(links)}" if links else _caller_phone_line(call)
@@ -118,6 +127,8 @@ def _delivery_message(
     details = None
     if delivery.destination == "chat":
         details = delivery.caller_details or _caller_phone_line(call)
+    elif delivery.destination == "deal":
+        details = delivery.caller_details
     if delivery.transcript_part is None:
         return _message(marker, CallSummary.model_validate(summary), details)
     # Оставляем запас под заголовок и ссылки даже для символов с двумя кодовыми единицами UTF-16.

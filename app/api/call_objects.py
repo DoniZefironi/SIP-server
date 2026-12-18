@@ -54,6 +54,7 @@ from app.services.voice_bot import (
     confirms_reference,
     embedded_reference,
     has_spoken_question,
+    needs_object_for_answer,
     needs_reference_digits,
     needs_thinking_prompt,
     question_pcm,
@@ -252,7 +253,7 @@ async def _reference_turn(
     if dialogue.stage in ("reference", "confirm_reference") and skips_reference(text):
         return VoiceTurn(status="ask_question"), b""
     reference = spoken_reference(text)
-    pending = None
+    pending = dialogue.pending_question if dialogue.stage == "reference" else None
     if reference is None and dialogue.prepare_question:
         reference = embedded_reference(text)
         if reference is not None:
@@ -332,12 +333,16 @@ async def _spoken_answer(
     looked_up = perf_counter()
     if answer is None:
         log.info("voice turn no_answer knowledge_ms=%d", (looked_up - started) * 1000)
+        if lookup is None and needs_object_for_answer(question):
+            return VoiceTurn(status="suggest_reference", question=question[:2000]), b""
         return VoiceTurn(status="no_answer"), b""
     if answer_requires_operator(answer, question=question):
         log.info("voice turn urgent_operator reason=knowledge_answer")
         return VoiceTurn(status="urgent_operator"), b""
     if not is_relevant_answer(question, answer):
         log.info("voice turn no_answer reason=knowledge_mismatch")
+        if lookup is None and needs_object_for_answer(question):
+            return VoiceTurn(status="suggest_reference", question=question[:2000]), b""
         return VoiceTurn(status="no_answer"), b""
 
     audio = await speech.synthesize(answer)

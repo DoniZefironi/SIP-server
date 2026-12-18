@@ -25,7 +25,9 @@ SAMPLE_RATE = 8000
 FRAME_BYTES = 320  # 20 мс моно, 16 бит.
 SPEECH_LEVEL = 192
 START_SILENCE_SECONDS = 5
-END_SILENCE_SECONDS = 1.1
+END_SILENCE_SECONDS = 1.4
+SHORT_SPEECH_BYTES = 2 * SAMPLE_RATE * 2  # Реплики короче 2 секунд ждём чуть дольше на паузе.
+SHORT_END_SILENCE_SECONDS = 1.8
 THINKING_DELAY_SECONDS = 0.25
 TURN_TIMEOUT_SECONDS = 17
 MAX_SPEECH_BYTES = 29 * SAMPLE_RATE * 2
@@ -88,7 +90,8 @@ def _play(path: Path, digits: str) -> int:
 
 class Utterance:
     def __init__(self) -> None:
-        self.pre_roll: deque[bytes] = deque(maxlen=12)
+        # 400 мс буфера до начала речи, чтобы не обрезать первые согласные.
+        self.pre_roll: deque[bytes] = deque(maxlen=20)
         self.pcm = bytearray()
         self.voiced_frames = 0
         self.last_speech: float | None = None
@@ -170,8 +173,14 @@ def listen(digits: str, answered: bool) -> tuple[str | None, bytes]:
         if utterance.last_speech is None:
             if now >= start_deadline:
                 break
-        elif now - utterance.last_speech >= END_SILENCE_SECONDS:
-            break
+        else:
+            silence_limit = (
+                SHORT_END_SILENCE_SECONDS
+                if utterance.last_speech_end < SHORT_SPEECH_BYTES
+                else END_SILENCE_SECONDS
+            )
+            if now - utterance.last_speech >= silence_limit:
+                break
 
     return None, utterance.audio()
 
@@ -209,7 +218,8 @@ def _request_turn(
     result = json.loads(body)
     if not isinstance(result, dict) or result.get("status") not in (
         "answered", "operator", "done", "repeat", "emergency", "urgent_operator", "no_answer",
-        "confirm_reference", "ask_reference_digits", "question_ready", "small_talk", "ended",
+        "confirm_reference", "ask_reference_digits", "suggest_reference",
+        "question_ready", "small_talk", "ended",
         *REFERENCE_PROMPTS, *FAULT_STAGES,
     ):
         raise RuntimeError("API голосового бота вернул неизвестный результат")
@@ -239,6 +249,7 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
     stage = "reference"
     reference = None
     pending_question = None
+    suggested_reference = False
     reported = False
     prompt = phrases / f"bot_question{suffix}"
     with TemporaryDirectory(prefix="savt-voice-") as directory:
@@ -269,8 +280,8 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                 turn = {"status": "repeat"}
             report_bot(linkedid, turn["status"] if audio else "no_audio")
             if linkedid and not reported and turn["status"] in (
-                "answered", "confirm_reference", "ask_reference_digits", "no_answer",
-                "urgent_operator", *REFERENCE_PROMPTS, *FAULT_STAGES,
+                "answered", "confirm_reference", "ask_reference_digits", "suggest_reference",
+                "no_answer", "urgent_operator", *REFERENCE_PROMPTS, *FAULT_STAGES,
             ):
                 agi(f'EXEC UserEvent "SavtCall,Stage: bot_answered,Linkedid: {linkedid}"')
                 reported = True
@@ -284,6 +295,19 @@ def dialogue(secret: str, phrases: Path, suffix: str, linkedid: str | None) -> s
                 case "urgent_operator":
                     _play(phrases / "bot_urgent_operator", "")
                     return "operator"
+                case "suggest_reference":
+                    if not suggested_reference:
+                        suggested_reference = True
+                        stage, reference = "reference", None
+                        pending_question = turn.get("question") or None
+                        prompt = phrases / f"bot_suggest_reference{suffix}"
+                        retries = 0
+                        continue
+                    history.clear()
+                    retries = 0
+                    stage, reference, pending_question = "question", None, None
+                    prompt = phrases / f"bot_no_answer{suffix}"
+                    continue
                 case "no_answer":
                     history.clear()
                     retries = 0
