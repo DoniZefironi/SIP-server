@@ -188,3 +188,96 @@ async def test_voice_turn_records_live_stt_trace_event(monkeypatch) -> None:
         "heard": "Шкаф управления СОСВ",
         "status": "ask_reference_digits",
     }
+
+
+async def test_call_detail_returns_bot_turns_and_bot_unanswered_lists_gaps(
+    monkeypatch, admin_session,
+) -> None:
+    now = datetime(2026, 12, 18, 7, 15, tzinfo=UTC)
+    call = Call(
+        id=160, linkedid="1797.160", direction="incoming", started_at=now, ended_at=now,
+        caller="+375296081350", sector=2, sector_by_default=False,
+        outcome=Outcome.BOT_ANSWERED, bot_started_at=now, bot_resolved=False,
+        object_lookup={
+            "number": "26_128", "status": "found",
+            "match": {
+                "kind": "project",
+                "cabinet_id": None,
+                "cabinet_number": None,
+                "project_id": 210,
+                "project_number": "26_128",
+                "bitrix_deal_id": None,
+            },
+        },
+    )
+    job = RecordingJob(call_id=160, audio_kind="mix", transcription_status="completed")
+    turn = CallEvent(
+        id=10, received_at=now, event="SavtBotTurn", linkedid="1797.160",
+        payload={
+            "endpoint": "voice-answer",
+            "question": "Можно ли мыть панель растворителем?",
+            "status": "no_answer",
+        },
+    )
+    ami = CallEvent(
+        id=9, received_at=now, event="UserEvent", linkedid="1797.160",
+        payload={"UserEvent": "SavtBot", "Stage": "no_answer"},
+    )
+
+    def _result(items):
+        return SimpleNamespace(all=lambda: items)
+
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=lambda model, cid: call if model is Call else job),
+        scalars=AsyncMock(side_effect=[
+            _result([]),
+            _result([turn, ami]),
+            _result([]),
+        ]),
+        scalar=AsyncMock(return_value=1),
+        execute=AsyncMock(return_value=_result([(turn, call)])),
+    )
+
+    async def db_session():
+        yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        detail = (await api.get("/api/calls/160")).json()
+        assert detail["bot_events"] == [{
+            "received_at": "2026-12-18T07:15:00Z",
+            "stage": "no_answer", "endpoint": None, "http_status": None,
+        }]
+        assert detail["bot_turns"] == [{
+            "received_at": "2026-12-18T07:15:00Z",
+            "endpoint": "voice-answer",
+            "stage": None,
+            "heard": None,
+            "question": "Можно ли мыть панель растворителем?",
+            "status": "no_answer",
+            "reference": None,
+            "reference_kind": None,
+            "answer": None,
+        }]
+
+        gaps = (await api.get("/api/statistics/bot-unanswered")).json()
+        assert gaps == {
+            "total": 1,
+            "items": [{
+                "event_id": 10,
+                "received_at": "2026-12-18T07:15:00Z",
+                "call_id": 160,
+                "caller": "+375296081350",
+                "sector": 2,
+                "status": "no_answer",
+                "question": "Можно ли мыть панель растворителем?",
+                "object_number": "26_128",
+            }],
+        }
+
+        bad = await api.get("/api/statistics/bot-unanswered", params={
+            "date_from": "2026-12-18T10:00:00Z", "date_to": "2026-12-18T09:00:00Z",
+        })
+        assert bad.status_code == 422

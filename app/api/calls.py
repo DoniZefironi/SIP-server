@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -88,6 +88,18 @@ class BotEventOut(BaseModel):
     http_status: int | None
 
 
+class BotTurnOut(BaseModel):
+    received_at: datetime
+    endpoint: str
+    stage: str | None = None
+    heard: str | None = None
+    question: str | None = None
+    status: str
+    reference: str | None = None
+    reference_kind: str | None = None
+    answer: str | None = None
+
+
 class CallDetail(CallOut):
     caller_name: str | None = None
     object_lookup: CallObjectLookup | None
@@ -95,6 +107,7 @@ class CallDetail(CallOut):
     bitrix_deal_url: str | None = None
     bot_started_at: datetime | None
     bot_events: list[BotEventOut]
+    bot_turns: list[BotTurnOut] = []
     transcription_status: str | None
     transcription_error: str | None
     transcript: str | None
@@ -362,7 +375,9 @@ async def get_call(
                 .order_by(BitrixDelivery.destination, BitrixDelivery.target_id, BitrixDelivery.part)
             )
         ).all()
-    bot_events = await _bot_events(call, session) if call.bot_started_at is not None else []
+    bot_events, bot_turns = (
+        await _bot_diagnostics(call, session) if call.bot_started_at is not None else ([], [])
+    )
     voicemail_left = job is not None and job.audio_kind in ("message", "fullmsg")
     transcript = job.transcript if job is not None else None
     has_full_variant = job is not None and job.audio_kind == "fullmsg"
@@ -403,6 +418,7 @@ async def get_call(
         bitrix_deal_url=bitrix.card_url("deal", deal_id) if bitrix and deal_id else None,
         bot_started_at=call.bot_started_at,
         bot_events=bot_events,
+        bot_turns=bot_turns,
         transcription_status="completed" if short_ready else status,
         transcription_error=None if short_ready else error,
         transcript=transcript,
@@ -470,29 +486,55 @@ async def _delivery_target_names(
     return names
 
 
-async def _bot_events(call: Call, session: AsyncSession) -> list[BotEventOut]:
+async def _bot_diagnostics(
+    call: Call, session: AsyncSession,
+) -> tuple[list[BotEventOut], list[BotTurnOut]]:
     rows = await session.scalars(
         select(CallEvent)
         .where(
             CallEvent.linkedid == call.linkedid,
-            CallEvent.event == "UserEvent",
-            CallEvent.payload["UserEvent"].as_string() == "SavtBot",
+            or_(
+                CallEvent.event == "SavtBotTurn",
+                and_(
+                    CallEvent.event == "UserEvent",
+                    CallEvent.payload["UserEvent"].as_string() == "SavtBot",
+                ),
+            ),
         )
         .order_by(CallEvent.id.desc())
-        .limit(50)
+        .limit(100)
     )
-    events = []
+    events: list[BotEventOut] = []
+    turns: list[BotTurnOut] = []
     for event in reversed(rows.all()):
-        stage = event.payload.get("Stage")
-        if stage:
-            status = event.payload.get("HTTPStatus", "")
-            events.append(BotEventOut(
-                received_at=event.received_at,
-                stage=stage,
-                endpoint=event.payload.get("Endpoint"),
-                http_status=int(status) if re.fullmatch(r"[1-5][0-9]{2}", status) else None,
-            ))
-    return events
+        payload = event.payload or {}
+        if event.event == "SavtBotTurn":
+            status = payload.get("status")
+            if status:
+                turns.append(BotTurnOut(
+                    received_at=event.received_at,
+                    endpoint=payload.get("endpoint") or "voice-turn",
+                    stage=payload.get("stage"),
+                    heard=payload.get("heard"),
+                    question=payload.get("question"),
+                    status=status,
+                    reference=payload.get("reference"),
+                    reference_kind=payload.get("reference_kind"),
+                    answer=payload.get("answer"),
+                ))
+        else:
+            stage = payload.get("Stage")
+            if stage:
+                status = payload.get("HTTPStatus", "")
+                events.append(BotEventOut(
+                    received_at=event.received_at,
+                    stage=stage,
+                    endpoint=payload.get("Endpoint"),
+                    http_status=(
+                        int(status) if re.fullmatch(r"[1-5][0-9]{2}", status) else None
+                    ),
+                ))
+    return events[-50:], turns[-50:]
 
 
 @router.post(

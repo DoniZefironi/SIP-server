@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 import hmac
+import inspect
 import logging
 import struct
 import wave
@@ -404,11 +405,12 @@ async def _confirmed_lookup(session: AsyncSession, linkedid: str) -> CallObjectL
 async def _record_bot_turn(
     session: AsyncSession | None, linkedid: str | None, payload: dict[str, str],
 ) -> None:
-    if session is None or not linkedid or not hasattr(session, "add"):
+    add = getattr(session, "add", None)
+    if session is None or not linkedid or add is None or inspect.iscoroutinefunction(add):
         return
     try:
         async with session.begin():
-            session.add(CallEvent(event="SavtBotTurn", linkedid=linkedid, payload=payload))
+            add(CallEvent(event="SavtBotTurn", linkedid=linkedid, payload=payload))
     except (SQLAlchemyError, OSError) as error:
         log.warning("voice turn trace not saved type=%s", type(error).__name__)
 

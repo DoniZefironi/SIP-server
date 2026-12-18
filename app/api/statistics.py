@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.api.calls import CallCounts, ClientContacts, lookup_client_contacts
-from app.db.models import Call
+from app.db.models import Call, CallEvent
 from app.db.session import get_session
 from app.services.call_history import (
     TAB_CONDITIONS,
@@ -68,6 +68,22 @@ class ReportPeriod(BaseModel):
 class ReportPeriods(BaseModel):
     timezone: str
     items: list[ReportPeriod]
+
+
+class BotUnansweredItem(BaseModel):
+    event_id: int
+    received_at: datetime
+    call_id: int | None
+    caller: str | None
+    sector: int | None
+    status: str
+    question: str
+    object_number: str | None = None
+
+
+class BotUnansweredPage(BaseModel):
+    items: list[BotUnansweredItem]
+    total: int
 
 
 @router.get("/periods")
@@ -185,3 +201,69 @@ async def caller_contacts(
         return ClientContacts(items=[])
     raw = row.caller_raw if normalize_phone(row.caller_raw) == number else phone
     return await lookup_client_contacts(request, session, number, raw)
+
+
+def _lookup_number(raw: dict | None) -> str | None:
+    if not isinstance(raw, dict):
+        return None
+    match = raw.get("match")
+    if isinstance(match, dict):
+        number = match.get("cabinet_number") or match.get("project_number")
+        if isinstance(number, str) and number:
+            return number
+    number = raw.get("number")
+    return number if isinstance(number, str) and number else None
+
+
+@router.get("/bot-unanswered")
+async def bot_unanswered_questions(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    date_from: AwareDatetime | None = None,
+    date_to: AwareDatetime | None = None,
+    sector: Annotated[int | None, Query(ge=1, le=9)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> BotUnansweredPage:
+    """Последние вопросы клиентов, на которые Ася не нашла ответ в базе знаний."""
+    if date_from is not None and date_to is not None and date_from >= date_to:
+        raise HTTPException(422, "Начало периода должно предшествовать концу")
+    conditions: list[ColumnElement[bool]] = [
+        CallEvent.event == "SavtBotTurn",
+        CallEvent.payload["status"].as_string().in_(("no_answer", "suggest_reference")),
+    ]
+    if date_from is not None:
+        conditions.append(CallEvent.received_at >= date_from)
+    if date_to is not None:
+        conditions.append(CallEvent.received_at < date_to)
+    if sector is not None:
+        conditions.append(Call.sector == sector)
+
+    base = (
+        select(CallEvent, Call)
+        .outerjoin(Call, Call.linkedid == CallEvent.linkedid)
+        .where(*conditions)
+    )
+    total = await session.scalar(
+        select(func.count())
+        .select_from(CallEvent)
+        .outerjoin(Call, Call.linkedid == CallEvent.linkedid)
+        .where(*conditions)
+    )
+    rows = (
+        await session.execute(base.order_by(CallEvent.id.desc()).limit(limit).offset(offset))
+    ).all()
+    items = []
+    for event, call in rows:
+        payload = event.payload or {}
+        question = (payload.get("question") or payload.get("heard") or "").strip()
+        items.append(BotUnansweredItem(
+            event_id=event.id,
+            received_at=event.received_at,
+            call_id=call.id if call is not None else None,
+            caller=call.caller if call is not None else None,
+            sector=call.sector if call is not None else None,
+            status=payload.get("status") or "no_answer",
+            question=question,
+            object_number=_lookup_number(call.object_lookup) if call is not None else None,
+        ))
+    return BotUnansweredPage(items=items, total=total or 0)
