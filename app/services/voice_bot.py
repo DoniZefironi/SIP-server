@@ -485,6 +485,16 @@ def reference_candidates(number: str) -> list[str]:
             if index <= 3:
                 _add("_".join((f"20{parts[index + 1]}", *tail)))
                 _add("_".join((parts[index + 1], *tail)))
+    # Если при диктовке «26 0 1» проглотился один ведущий ноль -> пробуем 3-значный номер «26_001».
+    for candidate in list(candidates):
+        cand_parts = [part for part in re.split(r"[._/\s-]+", candidate) if part]
+        if (
+            len(cand_parts) in (2, 3)
+            and re.fullmatch(r"[0-9]{2}", cand_parts[0])
+            and re.fullmatch(r"[0-9]{1,2}", cand_parts[1])
+            and (len(cand_parts) == 2 or len(cand_parts[2]) <= 2)
+        ):
+            _add("_".join((cand_parts[0], cand_parts[1].zfill(3), *cand_parts[2:])))
     return candidates
 
 

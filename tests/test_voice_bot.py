@@ -877,6 +877,8 @@ def test_nameplate_digit_prompt_and_number_candidates():
     ]
     assert "26_001" in reference_candidates("11_0_6_2026_0_0_1")
     assert "26_001" in reference_candidates("26_0_0_1")
+    assert reference_candidates("26_01") == ["26_01", "26_001"]
+    assert reference_candidates("2026_01") == ["2026_01", "26_01", "26_001"]
 
     for reply in (
         "Да", "Да, да.", "Да да да да", "Даааа!", "Ес", "Yes", "Ок", "Окей",
