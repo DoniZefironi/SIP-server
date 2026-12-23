@@ -1,5 +1,6 @@
 import asyncio
 import io
+import ipaddress
 import wave
 
 import httpx
@@ -21,6 +22,17 @@ class AiaiAudioError(AiaiError):
     pass
 
 
+def _is_local_host(host: str) -> bool:
+    normalized = host.strip("[]").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback
+
+
 def aiai_connection(settings: Settings) -> tuple[str, dict[str, str]]:
     key = settings.aiai_api_key.get_secret_value().strip()
     if not key:
@@ -29,8 +41,14 @@ def aiai_connection(settings: Settings) -> tuple[str, dict[str, str]]:
         url = httpx.URL(settings.aiai_base_url.strip())
     except httpx.InvalidURL:
         raise AiaiError("Некорректный TELEPHONY_AIAI_BASE_URL") from None
-    if url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
-        raise AiaiError("Для TELEPHONY_AIAI_BASE_URL нужен HTTPS-адрес без параметров и логина")
+    valid_scheme = url.scheme == "https" or (
+        url.scheme == "http" and bool(url.host) and _is_local_host(url.host)
+    )
+    if not valid_scheme or not url.host or url.userinfo or url.query or url.fragment:
+        raise AiaiError(
+            "Для TELEPHONY_AIAI_BASE_URL нужен HTTPS-адрес "
+            "(или HTTP для локальной сети) без параметров и логина"
+        )
     return str(url).rstrip("/"), {"Authorization": f"Bearer {key}"}
 
 
