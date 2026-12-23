@@ -351,3 +351,87 @@ async def test_telegram_notifier_validates_config_and_sends_messages() -> None:
             "disable_web_page_preview": True,
         },
     )
+
+
+async def test_system_queue_items_endpoint_returns_failed_summaries_and_bitrix(
+    monkeypatch, admin_session,
+) -> None:
+    from datetime import UTC, datetime
+
+    started = datetime(2026, 12, 18, 5, 50, tzinfo=UTC)
+    call = SimpleNamespace(
+        id=157,
+        started_at=started,
+        direction="incoming",
+        caller="+375296081350",
+        caller_raw="+375296081350",
+        sector=2,
+        outcome="bot_answered",
+    )
+    job = SimpleNamespace(
+        summary_status="failed",
+        summary_error="Превышен таймаут модели",
+        summary_retry_count=3,
+        transcription_status="completed",
+        last_error=None,
+        retry_count=0,
+    )
+    delivery = SimpleNamespace(
+        status="uncertain",
+        last_error="Таймаут ответа Bitrix24",
+        attempts=2,
+        destination="deal",
+        target_id=4512,
+        part=1,
+        parts=2,
+    )
+
+    session = AsyncMock(
+        scalar=AsyncMock(side_effect=[2, 1]),
+        execute=AsyncMock(side_effect=[
+            SimpleNamespace(all=lambda: [(job, call)]),
+            SimpleNamespace(all=lambda: [(delivery, call)]),
+        ]),
+    )
+
+    async def db_session():
+        yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, db_session)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as api:
+        summary_resp = await api.get("/api/system/queues/summary_failed")
+        bitrix_resp = await api.get("/api/system/queues/bitrix_uncertain")
+        invalid_resp = await api.get("/api/system/queues/unknown_kind")
+
+    assert summary_resp.status_code == 200
+    assert summary_resp.json() == {
+        "kind": "summary_failed",
+        "total": 2,
+        "items": [{
+            "call_id": 157,
+            "started_at": "2026-12-18T05:50:00Z",
+            "direction": "incoming",
+            "caller": "+375296081350",
+            "sector": 2,
+            "sector_name": "Наладка",
+            "outcome": "bot_answered",
+            "status": "failed",
+            "error": "Превышен таймаут модели",
+            "retry_count": 3,
+            "destination": None,
+            "target_id": None,
+            "part": None,
+            "parts": None,
+        }],
+    }
+
+    assert bitrix_resp.status_code == 200
+    bitrix_item = bitrix_resp.json()["items"][0]
+    assert bitrix_item["status"] == "uncertain"
+    assert bitrix_item["destination"] == "deal"
+    assert bitrix_item["target_id"] == 4512
+    assert bitrix_item["part"] == 1
+    assert bitrix_item["parts"] == 2
+    assert invalid_resp.status_code == 422

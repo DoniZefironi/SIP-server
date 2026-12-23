@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ami.client import AmiClient, AmiError
 from app.config import Settings
-from app.db.models import BitrixDelivery, RecordingJob
+from app.db.models import BitrixDelivery, Call, RecordingJob
 from app.db.session import SessionLocal, database_is_up
 
 log = logging.getLogger(__name__)
@@ -36,6 +37,36 @@ _HEALTHY_TRUNK_STATUSES = frozenset({
 
 type ComponentState = Literal["ok", "degraded", "down", "disabled", "unknown"]
 type WorkerState = Literal["running", "stopped", "failed"]
+type QueueIssueKind = Literal[
+    "transcription_pending",
+    "transcription_failed",
+    "summary_failed",
+    "bitrix_failed",
+    "bitrix_uncertain",
+]
+
+
+class QueueItemOut(BaseModel):
+    call_id: int
+    started_at: datetime
+    direction: str
+    caller: str | None = None
+    sector: int | None = None
+    sector_name: str | None = None
+    outcome: str | None = None
+    status: str
+    error: str | None = None
+    retry_count: int = 0
+    destination: str | None = None
+    target_id: int | None = None
+    part: int | None = None
+    parts: int | None = None
+
+
+class QueueItemsPage(BaseModel):
+    kind: QueueIssueKind
+    total: int
+    items: list[QueueItemOut]
 
 
 class SipTrunkStatus(BaseModel):
@@ -246,6 +277,101 @@ async def queue_health(session: AsyncSession) -> QueueHealth:
         bitrix_failed=deliveries_row.bitrix_failed,
         bitrix_uncertain=deliveries_row.bitrix_uncertain,
     )
+
+
+async def list_queue_items(
+    session: AsyncSession,
+    kind: QueueIssueKind,
+    settings: Settings,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> QueueItemsPage:
+    if kind in ("transcription_pending", "transcription_failed", "summary_failed"):
+        if kind == "transcription_pending":
+            condition = RecordingJob.transcription_status.in_(
+                ("pending", "submitting", "processing")
+            )
+        elif kind == "transcription_failed":
+            condition = RecordingJob.transcription_status == "failed"
+        else:
+            condition = RecordingJob.summary_status == "failed"
+
+        total = await session.scalar(
+            select(func.count()).select_from(RecordingJob).where(condition)
+        )
+        rows = (await session.execute(
+            select(RecordingJob, Call)
+            .join(Call, Call.id == RecordingJob.call_id)
+            .where(condition)
+            .order_by(Call.started_at.desc(), Call.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )).all()
+        items = [
+            QueueItemOut(
+                call_id=call.id,
+                started_at=call.started_at,
+                direction=call.direction,
+                caller=call.caller or call.caller_raw,
+                sector=call.sector,
+                sector_name=(
+                    settings.sector_names.get(call.sector) if call.sector is not None else None
+                ),
+                outcome=call.outcome,
+                status=(
+                    job.summary_status if kind == "summary_failed" else job.transcription_status
+                ),
+                error=job.summary_error if kind == "summary_failed" else job.last_error,
+                retry_count=(
+                    job.summary_retry_count if kind == "summary_failed" else job.retry_count
+                ),
+            )
+            for job, call in rows
+        ]
+        return QueueItemsPage(kind=kind, total=total or 0, items=items)
+
+    delivery_status = "failed" if kind == "bitrix_failed" else "uncertain"
+    condition = BitrixDelivery.status == delivery_status
+    total = await session.scalar(
+        select(func.count()).select_from(BitrixDelivery).where(condition)
+    )
+    rows = (await session.execute(
+        select(BitrixDelivery, Call)
+        .join(Call, Call.id == BitrixDelivery.call_id)
+        .where(condition)
+        .order_by(
+            Call.started_at.desc(),
+            Call.id.desc(),
+            BitrixDelivery.destination,
+            BitrixDelivery.target_id,
+            BitrixDelivery.part,
+        )
+        .limit(limit)
+        .offset(offset)
+    )).all()
+    items = [
+        QueueItemOut(
+            call_id=call.id,
+            started_at=call.started_at,
+            direction=call.direction,
+            caller=call.caller or call.caller_raw,
+            sector=call.sector,
+            sector_name=(
+                settings.sector_names.get(call.sector) if call.sector is not None else None
+            ),
+            outcome=call.outcome,
+            status=delivery.status,
+            error=delivery.last_error,
+            retry_count=delivery.attempts,
+            destination=delivery.destination,
+            target_id=delivery.target_id,
+            part=delivery.part,
+            parts=delivery.parts,
+        )
+        for delivery, call in rows
+    ]
+    return QueueItemsPage(kind=kind, total=total or 0, items=items)
 
 
 async def collect_system_status(
