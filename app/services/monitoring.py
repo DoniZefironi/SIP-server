@@ -111,6 +111,14 @@ async def _fetch_outbound_registrations(
     return True, trunks
 
 
+def _endpoint_trunk_status(device_state: str | None) -> str:
+    raw = (device_state or "Unknown").strip()
+    # Фронтенд считает нормой статус «Registered» и подсвечивает красным всё остальное.
+    if raw.lower() in _HEALTHY_TRUNK_STATUSES:
+        return "Registered"
+    return raw or "Unknown"
+
+
 async def _fetch_trunk_endpoints(
     ami: AmiClient,
     endpoint_names: tuple[str, ...],
@@ -144,20 +152,18 @@ async def _fetch_trunk_endpoints(
             if event is None:
                 trunks.append(SipTrunkStatus(name=name, status="NotFound"))
                 continue
-            status = (event.get("DeviceState") or "Unknown").strip()
             trunks.append(SipTrunkStatus(
                 name=name,
-                status=status,
+                status=_endpoint_trunk_status(event.get("DeviceState")),
                 server_uri=_extract_contact_uri(event.get("Contacts")),
             ))
     else:
         for name, event in endpoints.items():
             if name in skip_names or "trunk" not in name.lower():
                 continue
-            status = (event.get("DeviceState") or "Unknown").strip()
             trunks.append(SipTrunkStatus(
                 name=name,
-                status=status,
+                status=_endpoint_trunk_status(event.get("DeviceState")),
                 server_uri=_extract_contact_uri(event.get("Contacts")),
             ))
     return True, trunks

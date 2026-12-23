@@ -104,16 +104,16 @@ async def test_fetch_sip_trunks_detects_ip_trunk_endpoints_and_ignores_extension
 
         return SimpleNamespace(connected=True, list_action=AsyncMock(side_effect=list_action))
 
-    # Автообнаружение: life-trunk (Not in use / In use) → ok, недоступный 102 игнорируется.
+    # Автообнаружение: life-trunk (Not in use / In use) → ok (Registered для UI), 102 игнорируется.
     state, trunks = await fetch_sip_trunks(make_ami("Not in use"))
     assert state == "ok"
     assert trunks == [
-        SipTrunkStatus(name="life-trunk", status="Not in use", server_uri="sip:81.30.80.9:5060")
+        SipTrunkStatus(name="life-trunk", status="Registered", server_uri="sip:81.30.80.9:5060")
     ]
 
     state, trunks = await fetch_sip_trunks(make_ami("In use"))
     assert state == "ok"
-    assert trunks[0].status == "In use"
+    assert trunks[0].status == "Registered"
 
     # Отвал IP-транка → degraded.
     state, trunks = await fetch_sip_trunks(make_ami("Unavailable"))
