@@ -22,6 +22,17 @@ log = logging.getLogger(__name__)
 _TELEGRAM_API = "https://api.telegram.org"
 _TELEGRAM_TOKEN = re.compile(r"^[0-9]+:[A-Za-z0-9_-]{20,}$")
 _TELEGRAM_CHAT_ID = re.compile(r"^-?[0-9]{1,20}$")
+_HEALTHY_TRUNK_STATUSES = frozenset({
+    "registered",
+    "available",
+    "not in use",
+    "in use",
+    "busy",
+    "ringing",
+    "ring+inuse",
+    "on hold",
+    "reachable",
+})
 
 type ComponentState = Literal["ok", "degraded", "down", "disabled", "unknown"]
 type WorkerState = Literal["running", "stopped", "failed"]
@@ -60,19 +71,34 @@ class SystemStatus(BaseModel):
     queues: QueueHealth | None
 
 
-async def fetch_sip_trunks(
-    ami: AmiClient | None,
-) -> tuple[Literal["ok", "degraded", "unknown"], list[SipTrunkStatus]]:
-    if ami is None or not ami.connected:
-        return "unknown", []
+def is_trunk_healthy(trunk: SipTrunkStatus) -> bool:
+    return trunk.status.strip().lower() in _HEALTHY_TRUNK_STATUSES
+
+
+def _extract_contact_uri(contacts: str | None) -> str | None:
+    if not contacts:
+        return None
+    first = contacts.split(",", 1)[0].strip()
+    if not first:
+        return None
+    if "/" in first:
+        _, _, remainder = first.partition("/")
+        if remainder.startswith(("sip:", "sips:")):
+            return remainder
+    return first
+
+
+async def _fetch_outbound_registrations(
+    ami: AmiClient,
+) -> tuple[bool, list[SipTrunkStatus]]:
     try:
         reply, events = await ami.list_action({"Action": "PJSIPShowRegistrationsOutbound"})
     except (AmiError, TimeoutError, OSError):
-        return "unknown", []
+        return False, []
     if reply.get("Response") != "Success":
         if "no objects found" in reply.get("Message", "").lower():
-            return "ok", []
-        return "unknown", []
+            return True, []
+        return False, []
 
     trunks: list[SipTrunkStatus] = []
     for event in events:
@@ -82,11 +108,80 @@ async def fetch_sip_trunks(
         status = event.get("Status") or "Unknown"
         server_uri = event.get("ServerUri") or None
         trunks.append(SipTrunkStatus(name=name, status=status, server_uri=server_uri))
-    trunks.sort(key=lambda item: item.name)
-    state: Literal["ok", "degraded"] = (
-        "degraded" if any(item.status.lower() != "registered" for item in trunks) else "ok"
+    return True, trunks
+
+
+async def _fetch_trunk_endpoints(
+    ami: AmiClient,
+    endpoint_names: tuple[str, ...],
+    skip_names: set[str],
+) -> tuple[bool, list[SipTrunkStatus]]:
+    try:
+        reply, events = await ami.list_action({"Action": "PJSIPShowEndpoints"})
+    except (AmiError, TimeoutError, OSError):
+        return False, []
+    if reply.get("Response") != "Success":
+        message = reply.get("Message", "")
+        if "no objects found" in message.lower():
+            events = []
+        else:
+            log.warning("AMI PJSIPShowEndpoints не выполнен: %s", message or "ошибка ответа")
+            return False, []
+
+    endpoints: dict[str, dict[str, str]] = {}
+    for event in events:
+        if event.get("Event") != "EndpointList":
+            continue
+        name = (event.get("ObjectName") or "").strip()
+        if name:
+            endpoints[name] = event
+
+    trunks: list[SipTrunkStatus] = []
+    if endpoint_names:
+        targets = [name for name in endpoint_names if name not in skip_names]
+        for name in targets:
+            event = endpoints.get(name)
+            if event is None:
+                trunks.append(SipTrunkStatus(name=name, status="NotFound"))
+                continue
+            status = (event.get("DeviceState") or "Unknown").strip()
+            trunks.append(SipTrunkStatus(
+                name=name,
+                status=status,
+                server_uri=_extract_contact_uri(event.get("Contacts")),
+            ))
+    else:
+        for name, event in endpoints.items():
+            if name in skip_names or "trunk" not in name.lower():
+                continue
+            status = (event.get("DeviceState") or "Unknown").strip()
+            trunks.append(SipTrunkStatus(
+                name=name,
+                status=status,
+                server_uri=_extract_contact_uri(event.get("Contacts")),
+            ))
+    return True, trunks
+
+
+async def fetch_sip_trunks(
+    ami: AmiClient | None,
+    endpoint_names: tuple[str, ...] = (),
+) -> tuple[Literal["ok", "degraded", "unknown"], list[SipTrunkStatus]]:
+    if ami is None or not ami.connected:
+        return "unknown", []
+
+    reg_ok, reg_trunks = await _fetch_outbound_registrations(ami)
+    ep_ok, ep_trunks = await _fetch_trunk_endpoints(
+        ami,
+        endpoint_names,
+        skip_names={item.name for item in reg_trunks},
     )
-    return state, trunks
+    trunks = sorted([*reg_trunks, *ep_trunks], key=lambda item: item.name)
+    if any(not is_trunk_healthy(item) for item in trunks):
+        return "degraded", trunks
+    if (not reg_ok and not ep_ok) or (endpoint_names and not ep_ok):
+        return "unknown", trunks
+    return "ok", trunks
 
 
 def recordings_disk_status(path: Path) -> DiskStatus:
@@ -157,7 +252,7 @@ async def collect_system_status(
     else:
         ami_state = "connected" if ami_client.connected else "disconnected"
 
-    trunks_state, trunks = await fetch_sip_trunks(ami_client)
+    trunks_state, trunks = await fetch_sip_trunks(ami_client, settings.sip_trunk_endpoints)
     tasks: dict[str, asyncio.Task[None]] = getattr(app.state, "tasks", {})
     workers = worker_statuses(tasks)
     disk = await asyncio.to_thread(recordings_disk_status, settings.recordings_dir)
@@ -217,14 +312,14 @@ class AlertTracker:
         if snapshot.db == "down":
             current["db"] = "База данных PostgreSQL недоступна."
 
-        unregistered = [
+        unhealthy = [
             f"{trunk.name}: {trunk.status}"
             for trunk in snapshot.sip_trunks
-            if trunk.status.lower() != "registered"
+            if not is_trunk_healthy(trunk)
         ]
-        if unregistered:
+        if unhealthy:
             current["sip_trunks"] = (
-                "Проблема регистрации SIP-транка: " + ", ".join(unregistered)
+                "Проблема SIP-транка: " + ", ".join(unhealthy)
             )
 
         failed_workers = [name for name, state in snapshot.workers.items() if state == "failed"]

@@ -71,6 +71,118 @@ async def test_fetch_sip_trunks_parses_registered_degraded_and_empty() -> None:
     assert trunks[0].status == "Rejected"
 
 
+async def test_fetch_sip_trunks_detects_ip_trunk_endpoints_and_ignores_extensions() -> None:
+    def make_ami(life_state: str, include_life: bool = True) -> SimpleNamespace:
+        endpoint_events = [
+            {
+                "Event": "EndpointList",
+                "ObjectName": "101",
+                "DeviceState": "Not in use",
+                "Contacts": "101/sip:101@10.1.0.234:5060",
+            },
+            {
+                "Event": "EndpointList",
+                "ObjectName": "102",
+                "DeviceState": "Unavailable",
+                "Contacts": "",
+            },
+        ]
+        if include_life:
+            endpoint_events.append({
+                "Event": "EndpointList",
+                "ObjectName": "life-trunk",
+                "DeviceState": life_state,
+                "Contacts": "life-aor/sip:81.30.80.9:5060",
+            })
+
+        async def list_action(fields: dict[str, str]):
+            if fields["Action"] == "PJSIPShowRegistrationsOutbound":
+                return {"Response": "Error", "Message": "No objects found"}, []
+            if fields["Action"] == "PJSIPShowEndpoints":
+                return {"Response": "Success"}, endpoint_events
+            raise AssertionError(fields)
+
+        return SimpleNamespace(connected=True, list_action=AsyncMock(side_effect=list_action))
+
+    # Автообнаружение: life-trunk (Not in use / In use) → ok, недоступный 102 игнорируется.
+    state, trunks = await fetch_sip_trunks(make_ami("Not in use"))
+    assert state == "ok"
+    assert trunks == [
+        SipTrunkStatus(name="life-trunk", status="Not in use", server_uri="sip:81.30.80.9:5060")
+    ]
+
+    state, trunks = await fetch_sip_trunks(make_ami("In use"))
+    assert state == "ok"
+    assert trunks[0].status == "In use"
+
+    # Отвал IP-транка → degraded.
+    state, trunks = await fetch_sip_trunks(make_ami("Unavailable"))
+    assert state == "degraded"
+    assert trunks == [
+        SipTrunkStatus(name="life-trunk", status="Unavailable", server_uri="sip:81.30.80.9:5060")
+    ]
+
+    # Явный список эндпоинтов: пропавший транк тоже даёт degraded (NotFound).
+    state, trunks = await fetch_sip_trunks(
+        make_ami("Not in use", include_life=False),
+        endpoint_names=("life-trunk",),
+    )
+    assert state == "degraded"
+    assert trunks == [SipTrunkStatus(name="life-trunk", status="NotFound")]
+
+
+def test_settings_parse_sip_trunk_endpoints(monkeypatch) -> None:
+    monkeypatch.setenv("TELEPHONY_SIP_TRUNK_ENDPOINTS", "")
+    assert Settings(_env_file=None).sip_trunk_endpoints == ()
+
+    monkeypatch.setenv("TELEPHONY_SIP_TRUNK_ENDPOINTS", "life-trunk, backup-sip ")
+    assert Settings(_env_file=None).sip_trunk_endpoints == ("life-trunk", "backup-sip")
+
+    monkeypatch.setenv("TELEPHONY_SIP_TRUNK_ENDPOINTS", '["life-trunk"]')
+    assert Settings(_env_file=None).sip_trunk_endpoints == ("life-trunk",)
+
+
+def test_alert_tracker_handles_ip_trunk_availability_transitions() -> None:
+    tracker = AlertTracker(disk_threshold=85.0)
+    base = SystemStatus(
+        status="ok",
+        db="ok",
+        ami="connected",
+        sip_trunks_status="ok",
+        sip_trunks=[
+            SipTrunkStatus(name="life-trunk", status="Not in use", server_uri="sip:81.30.80.9:5060")
+        ],
+        workers={"ami": "running"},
+        disk=DiskStatus(
+            path="/srv/recordings", available=True,
+            total_bytes=100 * 1024**3, free_bytes=50 * 1024**3, used_percent=50.0,
+        ),
+        queues=QueueHealth(),
+    )
+    # Обычный переход Not in use <-> In use во время звонков не вызывает ложных алертов.
+    assert tracker.evaluate(base) == []
+    in_call = base.model_copy(update={
+        "sip_trunks": [SipTrunkStatus(name="life-trunk", status="In use")],
+    })
+    assert tracker.evaluate(in_call) == []
+
+    # Переход в Unavailable — немедленное предупреждение, повтор без спама.
+    down = base.model_copy(update={
+        "status": "degraded",
+        "sip_trunks_status": "degraded",
+        "sip_trunks": [SipTrunkStatus(name="life-trunk", status="Unavailable")],
+    })
+    alerts = tracker.evaluate(down)
+    assert len(alerts) == 1
+    assert "life-trunk: Unavailable" in alerts[0]
+    assert tracker.evaluate(down) == []
+
+    # Восстановление после перезагрузки роутера.
+    recovered = tracker.evaluate(base)
+    assert len(recovered) == 1
+    assert "восстановлено (sip_trunks)" in recovered[0]
+
+
 def test_alert_tracker_notifies_only_on_transitions_and_new_bitrix_failures() -> None:
     tracker = AlertTracker(disk_threshold=85.0)
     ok = SystemStatus(

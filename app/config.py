@@ -1,9 +1,10 @@
+import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AliasChoices, Field, PositiveInt, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 from app.services.local_synthesis import DEFAULT_VOICE, MODEL_PATH
@@ -84,6 +85,7 @@ class Settings(BaseSettings):
     bitrix_default_recipient: int | None = None
     monitoring_enabled: bool = True
     monitoring_interval: float = Field(default=120.0, ge=10.0)
+    sip_trunk_endpoints: Annotated[tuple[str, ...], NoDecode] = ()
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_alert_chat_id: str = ""
     disk_alert_threshold_percent: float = Field(default=85.0, ge=50.0, le=99.0)
@@ -103,6 +105,25 @@ class Settings(BaseSettings):
     @classmethod
     def _empty_call_id(cls, value: object) -> object:
         return None if value == "" else value
+
+    @field_validator("sip_trunk_endpoints", mode="before")
+    @classmethod
+    def _parse_sip_trunk_endpoints(cls, value: object) -> object:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return ()
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError("sip_trunk_endpoints должен быть списком")
+                return tuple(str(item).strip() for item in parsed if str(item).strip())
+            return tuple(part.strip() for part in raw.split(",") if part.strip())
+        if isinstance(value, (list, tuple, set)):
+            return tuple(str(item).strip() for item in value if str(item).strip())
+        return value
 
     @property
     def recording_transcription_provider(self) -> TranscriptionProvider:
