@@ -99,7 +99,12 @@ async def test_voice_bot_switch_uses_the_existing_astdb_flag(station: Station) -
         assert (await api.put(url, json={"enabled": "false"})).status_code == 422
         assert not station.writes
 
-        for mode, value in (("always", "1"), ("afterhours", "afterhours"), ("off", "0")):
+        for mode, value in (
+            ("always", "1"),
+            ("workhours", "workhours"),
+            ("afterhours", "afterhours"),
+            ("off", "0"),
+        ):
             response = await api.put(url, json={"mode": mode})
             assert response.status_code == 200
             assert station.values["savt", "voice_bot_enabled"] == value

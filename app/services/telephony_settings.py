@@ -37,12 +37,16 @@ _MAX_SECONDS = 2**31 - 1
 
 class VoiceBotMode(StrEnum):
     ALWAYS = "always"
+    WORKHOURS = "workhours"
     AFTERHOURS = "afterhours"
     OFF = "off"
 
 
 _VOICE_BOT_VALUES = {
-    VoiceBotMode.ALWAYS: "1", VoiceBotMode.AFTERHOURS: "afterhours", VoiceBotMode.OFF: "0",
+    VoiceBotMode.ALWAYS: "1",
+    VoiceBotMode.WORKHOURS: "workhours",
+    VoiceBotMode.AFTERHOURS: "afterhours",
+    VoiceBotMode.OFF: "0",
 }
 _VOICE_BOT_MODES = {value: mode for mode, value in _VOICE_BOT_VALUES.items()}
 

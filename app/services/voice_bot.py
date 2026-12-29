@@ -32,7 +32,10 @@ _SUGGEST_REF = "Чтобы проверить инструкцию вашего 
 _PROMPTS = {
     "bot_question": _INTRO,
     "bot_feedback": f"Можно задать ещё вопрос. {_TRANSFER} {_FINISH}",
-    "bot_question_afterhours": _INTRO,
+    "bot_question_afterhours": (
+        "Я голосовой помощник Ася, могу помочь вам прямо сейчас. "
+        "Назовите номер шкафа или задайте вопрос."
+    ),
     "bot_feedback_afterhours": f"Можно задать ещё вопрос. {_VOICEMAIL} {_FINISH}",
     "bot_ask_question": "Хорошо, задайте ваш вопрос.",
     "bot_ask_reference_digits": (
