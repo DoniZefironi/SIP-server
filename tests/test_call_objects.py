@@ -222,3 +222,42 @@ async def test_general_question_uses_shared_secret_and_provider_contract(
     assert str(outbound.url) == f"https://helper.savt.by{path}"
     assert outbound.headers["x-telephony-secret"] == "test-secret"
     assert json.loads(outbound.content) == {"question": question}
+
+
+async def test_local_llm_warmup_pings_private_host_once_and_skips_public(monkeypatch) -> None:
+    from app.api import call_objects
+
+    calls: list[httpx.Request] = []
+    real_http_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ок"}}]})
+
+    monkeypatch.setattr(
+        call_objects.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_http_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr(call_objects, "_last_warmup_at", 0.0)
+
+    public_settings = Settings(
+        aiai_base_url="https://api.aiai.by/v1",
+        aiai_api_key="test-key",
+        aiai_model="savt-qwen3-vl-30b",
+    )
+    assert call_objects._maybe_warmup_local_llm(public_settings) is None
+    assert not calls
+
+    local_settings = Settings(
+        aiai_base_url="http://10.1.0.93:8090/v1",
+        aiai_api_key="test-key",
+        aiai_model="savt-qwen3-vl-30b",
+    )
+    task = call_objects._maybe_warmup_local_llm(local_settings)
+    assert task is not None
+    assert call_objects._maybe_warmup_local_llm(local_settings) is None
+    await task
+    assert len(calls) == 1
+    assert str(calls[0].url) == "http://10.1.0.93:8090/v1/chat/completions"
+    assert json.loads(calls[0].content)["model"] == "savt-qwen3-vl-30b"

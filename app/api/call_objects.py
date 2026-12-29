@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import Settings, get_settings
 from app.db.models import Call, CallEvent
 from app.db.session import get_session
-from app.services.aiai import AiaiError
+from app.services.aiai import AiaiError, _is_local_host, aiai_connection
 from app.services.local_synthesis import SileroError
 from app.services.savtassist import (
     CallObjectLookup,
@@ -74,6 +74,50 @@ from app.services.voice_safety import answer_requires_operator, requires_special
 
 router = APIRouter(prefix="/internal/telephony", tags=["internal: telephony"])
 log = logging.getLogger(__name__)
+
+_WARMUP_INTERVAL_SECONDS = 60.0
+_last_warmup_at: float = 0.0
+_warmup_tasks: set[asyncio.Task[None]] = set()
+
+
+def _maybe_warmup_local_llm(settings: Settings) -> asyncio.Task[None] | None:
+    """Фоновый прогрев локальной LLM на начале звонка (не блокирует ход диалога)."""
+    global _last_warmup_at
+    model = settings.aiai_model.strip()
+    if not model:
+        return None
+    try:
+        base_url, headers = aiai_connection(settings)
+        host = httpx.URL(base_url).host
+    except (AiaiError, httpx.InvalidURL):
+        return None
+    if not host or not _is_local_host(host):
+        return None
+    now = perf_counter()
+    if _last_warmup_at and now - _last_warmup_at < _WARMUP_INTERVAL_SECONDS:
+        return None
+    _last_warmup_at = now
+
+    async def _ping() -> None:
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": "ок"}],
+                        "max_tokens": 1,
+                        "temperature": 0,
+                    },
+                )
+        except Exception as error:
+            log.debug("local llm warmup skipped: %s", type(error).__name__)
+
+    task = asyncio.create_task(_ping())
+    _warmup_tasks.add(task)
+    task.add_done_callback(_warmup_tasks.discard)
+    return task
 
 
 async def _cloud_http(request: Request) -> AsyncIterator[httpx.AsyncClient]:
@@ -541,6 +585,7 @@ async def voice_turn(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> VoiceTurn:
     """Обработать одну реплику. Короткий контекст хранится только в процессе AGI."""
+    _maybe_warmup_local_llm(settings)
     speech = _speech(settings, http)
     body = await _read_body(request, MAX_VOICE_TURN_BYTES)
     try:
