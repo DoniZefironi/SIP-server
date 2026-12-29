@@ -56,7 +56,7 @@ _PROMPTS = {
     "bot_how_are_you": "Всё хорошо, я на связи. Чем могу помочь?",
     "bot_thanks": "Пожалуйста.",
     "bot_goodbye": "Всего доброго!",
-    "bot_wait": "Тактактак",
+    "bot_wait": "Хм, секундочку, посмотрю в инструкции.",
     "bot_no_answer": f"Точного ответа у меня нет. Можете задать другой вопрос. {_TRANSFER}",
     "bot_no_answer_afterhours": (
         f"Точного ответа у меня нет. Можете задать другой вопрос. {_VOICEMAIL}"
@@ -693,12 +693,11 @@ async def _synthesize_prompts() -> dict[str, bytes]:
         speech = voice_synthesizer(get_settings(), http)
         prompts = {}
         for name, text in _PROMPTS.items():
-            speed = 1.55 if name == "bot_wait" else 1.0
             try:
                 try:
-                    prompts[name] = await speech.synthesize(text, speed=speed)
+                    prompts[name] = await speech.synthesize(text, speed=1.0)
                 except AiaiAudioError:
-                    prompts[name] = await speech.synthesize(text, speed=speed)
+                    prompts[name] = await speech.synthesize(text, speed=1.0)
             except (VoiceError, AiaiError, SileroError) as error:
                 raise VoiceError(f"{name}: {error}") from None
         return prompts

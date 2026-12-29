@@ -5,12 +5,22 @@ type SafetyRoute = Literal["emergency", "urgent_operator"]
 
 _CLAUSE = re.compile(r"[.!?;]+|\b(?:но|однако|зато)\b")
 _GLOW = r"(?:горит|горят|загорел(?:ся|ась|ось|ись))"
-_INDICATOR = r"(?:индикатор\w*|светодиод\w*|лампочк\w*|пиктограмм\w*|надпись)"
-_COLOR = r"(?:красн\w*|зелен\w*|желт\w*|оранжев\w*|син\w*|бел\w*|аварийн\w*)"
-_INDICATOR_LABEL = r"(?:питания|связи|ошибки|сети|работы|аварии|на (?:панели|шкафу|экране))"
+_INDICATOR = (
+    r"(?:индикатор\w*|светодиод\w*|диод\w*|ламп(?:очк)?\w*"
+    r"|пиктограмм\w*|знач(?:ок|к\w*)|иконк\w*|кнопк\w*"
+    r"|надпис\w*|сообщени\w*|табло|сигнал\w*|флаж(?:ок|к\w*)"
+    r"|ошибк\w*|авари\w*|код\w*|подсветк\w*|экран\w*|ввод\s*[12]?)"
+)
+_COLOR = r"(?:красн\w*|зелен\w*|желт\w*|оранжев\w*|син\w*|бел\w*|аварийн\w*|сигнальн\w*)"
+_INDICATOR_LABEL = (
+    r"(?:питания|связи|ошибки|сети|работы|аварии|пуск\w*|стоп\w*"
+    r"|на\s+(?:панели|шкафу|экране|двери|дверце|кнопке|датчике|реле|пч))"
+)
 _INDICATOR_GLOW = re.compile(
     rf"\b(?:{_GLOW}\s+(?:{_COLOR}\s+){{0,2}}{_INDICATOR}"
-    rf"|{_INDICATOR}(?:\s+{_INDICATOR_LABEL})?\s+{_GLOW})\b"
+    rf"|(?:{_COLOR}\s+)?{_INDICATOR}(?:\s+{_INDICATOR_LABEL}){{0,2}}\s+{_GLOW}"
+    rf"|{_GLOW}\s+{_COLOR}"
+    rf"|{_COLOR}\s+{_GLOW})\b"
 )
 _DANGER = re.compile(
     rf"\b(?:{_GLOW}|загорел[а-я]+|горени[ея]|тлеет|тлеют|пламен[яий]|огонь|огня"
@@ -40,6 +50,10 @@ _ALARM_EXPLANATION = re.compile(
     r"(?:что (?:значит|означает) авария (?:[«\"][^»\"\n]+[»\"]|сухой ход\b)"
     r"|почему авария [^.!?]*\bпосле квитировани\w*\b"
     r"|чем [^.!?]*\bотличается от\b)"
+)
+_ALARM_PANEL_ACTION = re.compile(
+    r"\b(?:как|где)\s+(?:можно\s+)?(?:сбросить|подтвердить|квитировать|убрать|посмотреть|открыть)"
+    r"\s+(?:(?:текущ\w*|активн\w*|эту|все)\s+)?авари\w*\b"
 )
 _TECHNICAL_RISK = re.compile(
     r"\b(?:(?:пахнет|воняет) (?:гарью|горелым|паленым|горелой проводкой|жженой проводкой)"
@@ -97,9 +111,11 @@ def safety_route(text: str, *, allow_alarm_description: bool = False) -> SafetyR
 
 def answer_requires_operator(text: str, *, question: str = "") -> bool:
     question = question.casefold().replace("ё", "е")
-    alarm_explanation = not _CURRENT.search(question) and any(
-        _ALARM_EXPLANATION.match(clause) for clause in _CLAUSE.split(question)
-    )
+    clauses = _CLAUSE.split(question)
+    alarm_explanation = (
+        not _CURRENT.search(question)
+        and any(_ALARM_EXPLANATION.match(clause) for clause in clauses)
+    ) or any(_ALARM_PANEL_ACTION.search(clause) for clause in clauses)
     return safety_route(text, allow_alarm_description=alarm_explanation) is not None or bool(
         _REPAIR_ADVICE.search(text.casefold())
     )
