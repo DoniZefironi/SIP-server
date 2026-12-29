@@ -35,7 +35,11 @@ source = source_path.read_bytes().replace(b"\r\n", b"\n")
 invocation = b"EAGI(savt-voice-bot.py,${PHRASES}"
 if source.count(invocation) != 1:
     raise SystemExit("В asterisk/extensions.conf не найден вызов голосового AGI.")
+leave_prompt = b"${PHRASES}/bot_leave_message"
+if source.count(leave_prompt) < 1:
+    raise SystemExit("В asterisk/extensions.conf не найден промпт bot_leave_message.")
 rendered = source.replace(invocation, b"EAGI(" + agi_file + b",${PHRASES}/" + phrase_dir, 1)
+rendered = rendered.replace(leave_prompt, b"${PHRASES}/" + phrase_dir + b"/bot_leave_message")
 output_path.write_bytes(rendered)
 PY
 chown root:asterisk "$candidate"
@@ -62,7 +66,7 @@ docker compose cp "app:/tmp/$phrase_dir/." "$work/" </dev/null
 
 prompts="bot_question bot_feedback bot_question_afterhours bot_feedback_afterhours
 bot_ask_question bot_ask_reference_digits bot_suggest_reference bot_suggest_reference_afterhours
-bot_reference_found bot_reference_unavailable bot_retry bot_retry_long bot_wait
+bot_reference_found bot_reference_unavailable bot_retry bot_retry_long bot_wait bot_leave_message
 bot_emergency bot_urgent_operator bot_no_answer bot_no_answer_afterhours
 bot_hello bot_hearing bot_how_are_you bot_thanks bot_goodbye bot_fault_location bot_fault_symptom"
 for prompt in $prompts; do
@@ -113,6 +117,7 @@ mv -fT -- "$candidate" "$extensions"
 
 if ! timeout 10s asterisk -rx 'dialplan reload' ||
    ! timeout 5s asterisk -rx 'dialplan show voice-bot-pilot' | grep -F "$agi_file" ||
+   ! timeout 5s asterisk -rx 'dialplan show afterhours-menu' | grep -F 'voice-bot-pilot' ||
    ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F 'savt-skip-bot/' ||
    ! timeout 5s asterisk -rx 'dialplan show reception' | grep -F 'savt-blacklist/${SAVT_BLOCK_NUM}' ||
    ! timeout 5s asterisk -rx 'dialplan show sector' | grep -F 'DEPARTMENT_BOT' ||

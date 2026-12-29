@@ -195,6 +195,34 @@ def test_profile_answer_must_match_the_requested_field_and_action():
     assert not is_relevant_answer(question, "Аватарка отображается в профиле.")
     assert is_relevant_answer(question, "В настройках профиля загрузите фото профиля.")
     assert is_relevant_answer(question, "В приложении нельзя поменять аватарку.")
+
+
+@pytest.mark.parametrize("phrase", [
+    "Голосовое сообщение",
+    "голосовое",
+    "Оставить голосовое сообщение",
+    "Хочу оставить сообщение",
+    "Я хочу записать голосовое сообщение",
+    "Запиши голосовое",
+    "Можно оставить голосовое?",
+    "Давай голосовое сообщение",
+    "Переключите на голосовое сообщение",
+    "Переведите на автоответчик",
+    "Автоответчик",
+    "На автоответчик",
+    "Голосовая почта",
+    "Запись сообщения",
+    "Отправить сообщение",
+    "Надиктовать сообщение",
+    "Оставить заявку",
+    "Ответ не помог",
+    "Не помогло",
+    "Ответ не помог, хочу оставить голосовое сообщение",
+])
+def test_voicemail_request_variants_route_to_operator_exit(phrase):
+    from app.services.voice_bot import voice_intent
+
+    assert voice_intent(phrase) == "operator"
     assert is_relevant_answer(
         "Как поменять имя?", "В приложении Savt Assist обновите имя в настройках профиля."
     )
